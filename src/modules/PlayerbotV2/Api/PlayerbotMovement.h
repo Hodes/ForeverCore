@@ -241,6 +241,13 @@ void UpdateSwimState(Player* p);
 // LaunchRoute: the bot runs `pts` (its own place first) as one spline, motion type WAYPOINT; a route asked for while a jump is in
 // the air is kept and run on landing instead. UpdateTravelJump: maybe jump (tier cadence). FinishTravelJump: every frame: the kept
 // route starts on landing. World thread only.
+using RouteModifierFn = bool(*)(Player* p, std::vector<G3D::Vector3>& pts, bool run);
+void RegisterRouteModifier(RouteModifierFn fn);
+using JumpRateModifierFn = float(*)(Player* p, float baseRate);
+void RegisterJumpRateModifier(JumpRateModifierFn fn);
+using MovePauseFn = bool(*)(Player* p);
+void RegisterMovePauseHook(MovePauseFn fn);
+bool IsMovementPaused(Player* p);
 void LaunchRoute(Player* p, std::vector<G3D::Vector3>&& pts, bool run);
 void UpdateTravelJump(Player* p);
 void FinishTravelJump(Player* p);

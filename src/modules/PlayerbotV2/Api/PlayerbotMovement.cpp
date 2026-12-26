@@ -4,6 +4,8 @@
 
 #include "PlayerbotMovement.h"
 
+#include <atomic>
+
 #include "Map.h"
 #include "MapDefines.h"
 #include "MapManager.h"
@@ -1367,7 +1369,12 @@ constexpr float kJumpAirSec = 0.825f;
 constexpr uint32 kJumpGapMs = 4000;       // no second jump within 4 s
 constexpr float kJumpMaxTurn = 0.35f;     // the jumped stretch turns by at most 20 degrees
 constexpr float kJumpMaxRise = 1.0f;      // and rises or falls by at most 1 y
-constexpr float kJumpRunAfter = 5.0f;     // and leaves at least 5 y of the route to run after it
+constexpr float kJumpRunAfter = 2.5f;     // and leaves at least 2.5 y of the route to run after it
+
+bool ActionJumpsEnabled()
+{
+    return sConfigMgr->GetBoolDefault("Playerbot.HodesAnima.Movement.ActionJumps.Enable", false, true);
+}
 
 void LaunchRouteSpline(Player* p, std::vector<G3D::Vector3> const& pts, bool run)
 {
@@ -1404,10 +1411,43 @@ bool RouteProgress(std::vector<G3D::Vector3> const& pts, float x, float y, size_
 
 } // namespace
 
+namespace {
+std::atomic<RouteModifierFn> g_routeModifier{ nullptr };
+std::atomic<JumpRateModifierFn> g_jumpRateModifier{ nullptr };
+std::atomic<MovePauseFn> g_movePauseHook{ nullptr };
+}
+
+void RegisterRouteModifier(RouteModifierFn fn)
+{
+    g_routeModifier.store(fn, std::memory_order_release);
+}
+
+void RegisterJumpRateModifier(JumpRateModifierFn fn)
+{
+    g_jumpRateModifier.store(fn, std::memory_order_release);
+}
+
+void RegisterMovePauseHook(MovePauseFn fn)
+{
+    g_movePauseHook.store(fn, std::memory_order_release);
+}
+
+bool IsMovementPaused(Player* p)
+{
+    if (MovePauseFn fn = g_movePauseHook.load(std::memory_order_acquire))
+        return fn(p);
+    return false;
+}
+
 void LaunchRoute(Player* p, std::vector<G3D::Vector3>&& pts, bool run)
 {
     if (!p)
         return;
+    if (RouteModifierFn fn = g_routeModifier.load(std::memory_order_acquire))
+    {
+        if (!fn(p, pts, run))
+            return;
+    }
     if (TravelJumpsPerMinute() <= 0.0f)
     {
         LaunchRouteSpline(p, pts, run);
@@ -1436,15 +1476,106 @@ void LaunchRoute(Player* p, std::vector<G3D::Vector3>&& pts, bool run)
 
 void UpdateTravelJump(Player* p)
 {
-    float const rate = TravelJumpsPerMinute();
+    float rate = TravelJumpsPerMinute();
     if (rate <= 0.0f || !p || !p->IsInWorld())
         return;
+    if (JumpRateModifierFn fn = g_jumpRateModifier.load(std::memory_order_acquire))
+    {
+        rate = fn(p, rate);
+        if (rate <= 0.0f)
+            return;
+    }
     auto& runs = RouteRuns();
     auto it = runs.find(p->GetGUID().GetCounter());
-    if (it == runs.end() || it->second.inAir)
-        return;
-    RouteRun& r = it->second;
     uint32 const now = GameTime::GetGameTimeMS();
+
+    bool isRouteRun = (it != runs.end() && !it->second.pts.empty());
+    if (it != runs.end() && it->second.inAir)
+        return;
+
+    if (!isRouteRun)
+    {
+        if (!ActionJumpsEnabled())
+            return;
+        if (p->movespline->Finalized() || !p->movespline->Initialized() || p->HasUnitMovementFlag(MOVEMENTFLAG_WALKING))
+            return;
+        if (!p->IsAlive() || p->IsInCombat() || p->IsInWater() || p->IsFlying() || p->IsFalling() || p->IsInFlight() || p->GetTransport() ||
+            p->GetVehicle() || p->HasUnitState(UNIT_STATE_NOT_MOVE) || p->IsNonMeleeSpellCast(false))
+            return;
+
+        if (runs.size() > 4096)
+            runs.clear();
+        RouteRun& r = runs[p->GetGUID().GetCounter()];
+        uint32 const dt = r.lastCheckMs ? std::min<uint32>(now - r.lastCheckMs, 1000u) : 0u;
+        r.lastCheckMs = now;
+        if (dt == 0 || (r.lastJumpMs && now - r.lastJumpMs < kJumpGapMs))
+            return;
+        if (rand_norm() >= 1.0 - std::exp(-double(rate) / 60.0 * double(dt) / 1000.0))
+            return;
+
+        G3D::Vector3 const dest = p->movespline->FinalDestination();
+        float const px = p->GetPositionX(), py = p->GetPositionY(), pz = p->GetPositionZ();
+        float const dx = dest.x - px, dy = dest.y - py;
+        float const dist = std::hypot(dx, dy);
+        float const jumpLen = p->GetSpeed(MOVE_RUN) * kJumpAirSec;
+        if (dist < jumpLen + kJumpRunAfter)
+            return;
+
+        float const t = jumpLen / dist;
+        G3D::Vector3 land(px + dx * t, py + dy * t, pz + (dest.z - pz) * t);
+        if (std::fabs(land.z - pz) > kJumpMaxRise)
+            return;
+
+        Map* m = p->GetMap();
+        if (!m)
+            return;
+        float groundLand = INVALID_HEIGHT, groundMid = INVALID_HEIGHT;
+        float const mx = (px + land.x) * 0.5f, my = (py + land.y) * 0.5f, mz = (pz + land.z) * 0.5f;
+        try
+        {
+            groundLand = m->GetHeight(p->GetPhaseShift(), land.x, land.y, land.z + 2.0f, true, 5.0f);
+            groundMid = m->GetHeight(p->GetPhaseShift(), mx, my, mz + 2.0f, true, 5.0f);
+        }
+        catch (...)
+        {
+            return;
+        }
+        if (groundLand <= INVALID_HEIGHT || std::fabs(groundLand - land.z) > 0.6f || groundMid <= INVALID_HEIGHT || std::fabs(groundMid - mz) > 1.5f)
+            return;
+        land.z = groundLand;
+        ZLiquidStatus const wet = m->GetLiquidStatus(p->GetPhaseShift(), land.x, land.y, land.z, map_liquidHeaderTypeFlags::AllLiquids, nullptr,
+                                                     p->GetCollisionHeight());
+        if (wet != LIQUID_MAP_NO_WATER && wet != LIQUID_MAP_ABOVE_WATER)
+            return;
+        if (!p->IsWithinLOS(land.x, land.y, land.z + 2.0f) || !p->IsWithinLOS(mx, my, mz + 3.2f))
+            return;
+
+        std::vector<G3D::Vector3> after;
+        after.push_back(land);
+        after.push_back(dest);
+
+        float const height = Movement::gravity * kJumpAirSec * kJumpAirSec / 8.0f;
+        float const speedXY = std::hypot(land.x - px, land.y - py) / kJumpAirSec;
+        p->GetMotionMaster()->LaunchMoveSpline([land, height, speedXY](Movement::MoveSplineInit& init)
+        {
+            init.MoveTo(land.x, land.y, land.z, /*generatePath*/ false);
+            init.SetParabolic(height, 0);
+            init.SetVelocity(speedXY);
+        }, 0, MOTION_PRIORITY_NORMAL, WAYPOINT_MOTION_TYPE);
+
+        r.inAir = true;
+        r.jumpPriorId = p->movespline->GetId();
+        r.jumpSplineId = 0;
+        r.jumpLand = land;
+        r.jumpLen = jumpLen;
+        r.launchMs = now;
+        r.after = std::move(after);
+        r.afterRun = true;
+        r.lastJumpMs = now ? now : 1u;
+        return;
+    }
+
+    RouteRun& r = it->second;
     if (!r.splineId)
     {
         if (r.pts.size() >= 2 && SplineIsOurs(p, r.priorId, r.pts.back()))

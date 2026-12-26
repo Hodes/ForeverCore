@@ -1766,6 +1766,8 @@ static bool PathFailLogDue(uint64 bot_guid)
 Result API::move_to(float x, float y, float z, bool run, bool direct, bool drop, bool follow_drop, float max_walk)
 {
     if (!p_) return Result::Other;
+    if (BotMovement::IsMovementPaused(p_))
+        return Result::Ok;
     if (p_->IsAlive())
         StandForMove(p_);
 
@@ -5376,6 +5378,8 @@ Result API::calendar_rsvp_all_pending(bool accept, uint32* out_responded)
 Result API::face_target(ObjectGuid target, bool combat)
 {
     if (!p_) return Result::Other;
+    if (BotMovement::IsMovementPaused(p_))
+        return Result::Ok;
     if (target.IsEmpty()) return Result::InvalidTarget;
     Unit* u = ObjectAccessor::GetUnit(*p_, target);
     if (!u)
