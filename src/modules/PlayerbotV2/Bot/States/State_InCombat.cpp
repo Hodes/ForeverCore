@@ -1,4 +1,4 @@
-﻿// State_InCombat - Combat dispatch. Looks up the (class, spec) APL from the
+// State_InCombat - Combat dispatch. Looks up the (class, spec) APL from the
 // rotation registry and runs it. If no rotation is registered, the bot just
 // engages auto-attack on its current target — never freezes.
 
@@ -13,6 +13,7 @@
 #include "Bot/GroupFight.h"
 #include "Bot/MeleeReach.h"
 #include "Bot/BotIntentEmitter.h"
+#include "Api/PlayerbotAnimaHooks.h"
 #include "Bot/Raid/RaidCombat.h"                 // raid encounter orders (MC/BWL/Onyxia/Naxx)
 #include "Bot/Raid/RaidEncounters.h"             // Raid::Retaunts
 #include "Bot/RunToTankRules.h"                 // EnemyBlocksRunToTank
@@ -5695,6 +5696,63 @@ void DispatchInCombat(BotAI& ai,
             ThreatHoldWait(ai, snapshot, emit, t, th, IsMeleeSpec(snapshot.cls(), snapshot.spec()));
             return;
         }
+    // ADR-013 A3: Priest ranged-stall fallback pilot in open world PvE (non-blocking ProposalCache).
+    // Runs whenever a target `t` is chosen — even when `t == snapshot.victim()` — so tick 2+ consumes
+    // the queued Python proposal instead of sheathing/unsheathing at range.
+    if (!t.IsEmpty() && snapshot.cls() == CLASS_PRIEST && !snapshot.is_in_instance() &&
+        !snapshot.in_battleground() && AnimaHooks::HasCombatRuleHook())
+    {
+        float bx = 0.f, by = 0.f, bz = 0.f;
+        snapshot.position(bx, by, bz);
+        float tx = bx, ty = by, tz = bz, dist = 0.f;
+        bool found_pos = false;
+        for (auto const& u : snapshot.raw().combat.nearby_enemies)
+            if (u.guid == t) { tx = u.x; ty = u.y; tz = u.z; found_pos = true; break; }
+        if (!found_pos)
+            for (auto const& u : snapshot.raw().combat.attackers)
+                if (u.guid == t) { tx = u.x; ty = u.y; tz = u.z; found_pos = true; break; }
+        if (found_pos)
+            dist = std::sqrt((tx - bx) * (tx - bx) + (ty - by) * (ty - by) + (tz - bz) * (tz - bz));
+
+        AnimaHooks::CombatRuleQuery q;
+        q.bot_guid = snapshot.guid().GetCounter();
+        q.bot_name = snapshot.name();
+        q.bot_class = "priest";
+        q.spec = snapshot.spec();
+        q.level = snapshot.level();
+        q.hp_pct = snapshot.hp_pct();
+        q.mana_pct = snapshot.max_power(0) > 0 ? snapshot.power_pct(0) : 100;
+        q.in_combat = snapshot.in_combat();
+        q.is_moving = snapshot.is_moving();
+        q.in_instance = false;
+        q.in_pvp = false;
+        q.has_wand = snapshot.raw().consumables.wand_school_mask != 0;
+        q.rule_name = "combat:fallback_attack";
+        q.victim_guid = t.GetCounter();
+        q.victim_distance_yd = dist;
+
+        auto const verdict = AnimaHooks::QueryCombatRule(q);
+        if (verdict.kind == AnimaHooks::DecisionKind::Intent)
+        {
+            if (verdict.intent_name == "cast_spell" && verdict.spell_name == "smite")
+            {
+                if (emit.cast(585, t))
+                {
+                    ai.set_last_rule_fired("anima:priest_smite");
+                    return;
+                }
+            }
+            else if (verdict.intent_name == "approach_target" && found_pos)
+            {
+                if (emit.move_to(tx, ty, tz, /*run*/ true))
+                {
+                    ai.set_last_rule_fired("anima:priest_approach");
+                    return;
+                }
+            }
+        }
+    }
+
     if (!t.IsEmpty() && t != snapshot.victim())
     {
         // Lockout-gate: refused StartAttack (immune / phased / vehicle /

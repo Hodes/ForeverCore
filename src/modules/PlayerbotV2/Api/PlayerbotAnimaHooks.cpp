@@ -6,6 +6,9 @@ namespace Playerbot::AnimaHooks {
 
 namespace {
 std::atomic<SocialObserveFn> g_socialObserveHook{ nullptr };
+std::atomic<SocialDecisionFn> g_socialDecisionHook{ nullptr };
+std::atomic<PartyRouteFn> g_partyRouteHook{ nullptr };
+std::atomic<CombatRuleFn> g_combatRuleHook{ nullptr };
 std::atomic<SessionLifecycleFn> g_sessionLifecycleHook{ nullptr };
 }
 
@@ -23,6 +26,57 @@ void NotifySocialObserve(SocialObserveEvent const& ev)
 {
     if (SocialObserveFn fn = g_socialObserveHook.load(std::memory_order_acquire))
         fn(ev);
+}
+
+void RegisterSocialDecisionHook(SocialDecisionFn fn)
+{
+    g_socialDecisionHook.store(fn, std::memory_order_release);
+}
+
+bool HasSocialDecisionHook()
+{
+    return g_socialDecisionHook.load(std::memory_order_acquire) != nullptr;
+}
+
+DecisionVerdict QuerySocialDecision(SocialObserveEvent const& ev)
+{
+    if (SocialDecisionFn fn = g_socialDecisionHook.load(std::memory_order_acquire))
+        return fn(ev);
+    return {};
+}
+
+void RegisterPartyRouteHook(PartyRouteFn fn)
+{
+    g_partyRouteHook.store(fn, std::memory_order_release);
+}
+
+bool HasPartyRouteHook()
+{
+    return g_partyRouteHook.load(std::memory_order_acquire) != nullptr;
+}
+
+PartyRouteVerdict QueryPartyRoute(PartyRouteQuery const& q)
+{
+    if (PartyRouteFn fn = g_partyRouteHook.load(std::memory_order_acquire))
+        return fn(q);
+    return {};
+}
+
+void RegisterCombatRuleHook(CombatRuleFn fn)
+{
+    g_combatRuleHook.store(fn, std::memory_order_release);
+}
+
+bool HasCombatRuleHook()
+{
+    return g_combatRuleHook.load(std::memory_order_acquire) != nullptr;
+}
+
+DecisionVerdict QueryCombatRule(CombatRuleQuery const& q)
+{
+    if (CombatRuleFn fn = g_combatRuleHook.load(std::memory_order_acquire))
+        return fn(q);
+    return {};
 }
 
 void RegisterSessionLifecycleHook(SessionLifecycleFn fn)

@@ -1,4 +1,5 @@
-#include "HodesAnimaMovement.h"
+#include "Movement/HodesAnimaMovement.h"
+#include "Runtime/AnimaPythonRuntime.h"
 
 #include "Config.h"
 #include "GameTime.h"
@@ -283,6 +284,17 @@ float ModifyJumpRate(Player* p, float baseRate)
 {
     if (!g_jumpPersonalityEnabled.load(std::memory_order_acquire) || !p || baseRate <= 0.0f)
         return baseRate;
+
+    // ADR-013 A3: consultar política não-bloqueante do runtime Python (fallback nativo abaixo)
+    bool const in_inst = p->GetMap() && p->GetMap()->Instanceable();
+    if (!in_inst)
+    {
+        float py_scale = 1.0f;
+        std::string cls_name;
+        if (HodesAnima::Runtime::QueryMovementJumpScale(
+                p->GetGUID().GetCounter(), p->GetName(), cls_name, baseRate, false, py_scale))
+            return baseRate * std::clamp(py_scale, 0.0f, 3.0f);
+    }
 
     uint64 const h = SplitMix64(p->GetGUID().GetCounter() ^ 0x9E3779B97F4A7C15ULL);
     uint32 const quietRoll = uint32(h % 100ULL);

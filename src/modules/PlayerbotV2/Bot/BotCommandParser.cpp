@@ -1,4 +1,4 @@
-﻿#include "BotCommandParser.h"
+#include "BotCommandParser.h"
 #include "Api/BotLanguage.h"
 #include "GroupOrderText.h"   // ClassifyGroupOrder: which refused whispers get an answer
 #include "BotBridgeFormat.h"   // Bridge::SafeOrder: the orders an unowned bot takes from its group
@@ -821,6 +821,7 @@ bool OrderDistance(Player* sender, Player* bot, std::string const& rest)
     yd = std::clamp(yd, 2.0f, 20.0f);
     BotAI* ai = Services::Registry().ai(bot->GetGUID().GetCounter());
     if (!ai) return true;
+    float const prev_yd = ai->follow_distance();
     ai->set_follow_distance(yd);
     ai->set_spacing_yards(yd);
     ai->note_formation_changed();
@@ -840,7 +841,7 @@ bool OrderDistance(Player* sender, Player* bot, std::string const& rest)
     TC_LOG_INFO("playerbot.v2", "[owner_order] {} from {}: follow distance {:.1f} y", bot->GetName(), sender->GetName(), yd);
     if (t_direct_whisper)   // whispered to this one bot: it applies to it only and it always answers
         Push(bot, WhisperIntent{sender->GetName(), fmt::format("{}: following at {} yards", bot->GetName(), int(std::lround(yd)))});
-    else if (bot->GetGUID().GetCounter() == lowest)
+    else if (bot->GetGUID().GetCounter() == lowest && std::fabs(prev_yd - yd) > 0.05f)
         Push(bot, WhisperIntent{sender->GetName(), fmt::format("Follow distance {} yards", int(std::lround(yd)))});
     return true;
 }

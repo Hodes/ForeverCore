@@ -42,6 +42,9 @@ public:
         Playerbot::BotMovement::RegisterJumpRateModifier(&HodesAnima::Movement::ModifyJumpRate);
         Playerbot::BotMovement::RegisterMovePauseHook(&HodesAnima::Movement::IsChatPaused);
         Playerbot::AnimaHooks::RegisterSocialObserveHook(&HodesAnima::Runtime::ObserveSocial);
+        Playerbot::AnimaHooks::RegisterSocialDecisionHook(&HodesAnima::Runtime::DecideSocial);
+        Playerbot::AnimaHooks::RegisterPartyRouteHook(&HodesAnima::Runtime::DecidePartyRoute);
+        Playerbot::AnimaHooks::RegisterCombatRuleHook(&HodesAnima::Runtime::DecideCombatRule);
         Playerbot::AnimaHooks::RegisterSessionLifecycleHook(&HodesAnima::Runtime::OnSessionLifecycle);
 #endif
         HodesAnima::Runtime::Start();
@@ -57,6 +60,9 @@ public:
     {
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
         Playerbot::AnimaHooks::RegisterSocialObserveHook(nullptr);
+        Playerbot::AnimaHooks::RegisterSocialDecisionHook(nullptr);
+        Playerbot::AnimaHooks::RegisterPartyRouteHook(nullptr);
+        Playerbot::AnimaHooks::RegisterCombatRuleHook(nullptr);
         Playerbot::AnimaHooks::RegisterSessionLifecycleHook(nullptr);
 #endif
         HodesAnima::Runtime::Shutdown();
@@ -120,6 +126,19 @@ public:
             st.startup_probe_ok ? "ok" : "fail",
             st.sessions_opened,
             st.sessions_closed);
+        handler->PSendSysMessage(
+            "[HodesAnima] cache(hit/miss/exp)={}/{}/{} actions(veto/skip/intent/policy)={}/{}/{}/{} timeouts={} lat_us(p50/p95/p99)={}/{}/{}",
+            st.hits,
+            st.misses,
+            st.expired,
+            st.vetoes,
+            st.skips,
+            st.intents,
+            st.policies,
+            st.sync_timeouts,
+            st.p50_us,
+            st.p95_us,
+            st.p99_us);
         if (!st.last_error.empty())
             handler->PSendSysMessage("[HodesAnima] last_error: {}", st.last_error);
         return true;

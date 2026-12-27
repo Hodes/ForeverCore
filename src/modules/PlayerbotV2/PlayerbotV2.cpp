@@ -4305,6 +4305,39 @@ void Module::OnWhisperReceived(Player* sender, Player* receiver, std::string con
     if (!initialized_ || !sender || !receiver) return;
     const BotId id = receiver->GetGUID().GetCounter();
     if (!Services::Registry().has(id)) return;     // not one of ours
+
+    // Classic 1.60 client quirk: /w or /cw to "Name Surname" sends the first name as recipient
+    // and prepends the bot's own surname as the first word of the whisper body.
+    std::string clean_msg = msg;
+    if (std::string const surname = sCharacterCache->GetCharacterSurnameByGuid(receiver->GetGUID()); !surname.empty())
+    {
+        if (clean_msg.size() > surname.size())
+        {
+            bool prefix_match = true;
+            for (size_t i = 0; i < surname.size(); ++i)
+            {
+                if (std::tolower(static_cast<unsigned char>(clean_msg[i])) !=
+                    std::tolower(static_cast<unsigned char>(surname[i])))
+                {
+                    prefix_match = false;
+                    break;
+                }
+            }
+            if (prefix_match)
+            {
+                char const sep = clean_msg[surname.size()];
+                if (sep == ' ' || sep == '\t' || sep == ',' || sep == ':')
+                {
+                    size_t pos = surname.size() + 1;
+                    while (pos < clean_msg.size() && (clean_msg[pos] == ' ' || clean_msg[pos] == '\t'))
+                        ++pos;
+                    if (pos < clean_msg.size())
+                        clean_msg = clean_msg.substr(pos);
+                }
+            }
+        }
+    }
+
     // Try the command parser first â€” if it recognized a verb it returns
     // true and we're done. Otherwise fall through to the social reactor
     // so non-command whispers ("hi", "ty for the help") still get a
@@ -4312,11 +4345,11 @@ void Module::OnWhisperReceived(Player* sender, Player* receiver, std::string con
     // bot get silence, which reads as broken.
     // "can I join your guild" / "пригласи в гильдию": a guild invite (or why not). Ahead of the parser: the owner's own
     // "invite" (a group invite) has no guild word, so it still reaches the parser.
-    if (GuildWhisperInvite::TryRequest(sender, receiver, msg)) return;
-    if (BotCommandParser::Dispatch(sender, receiver, msg)) return;
+    if (GuildWhisperInvite::TryRequest(sender, receiver, clean_msg)) return;
+    if (BotCommandParser::Dispatch(sender, receiver, clean_msg)) return;
     // A short "yes" / "inv" right after the bot talked about its guild, or after its Trade recruiting line.
-    if (GuildWhisperInvite::TryFollowUp(sender, receiver, msg)) return;
-    BotChatReactor::ReactWhisper(sender, receiver, msg);
+    if (GuildWhisperInvite::TryFollowUp(sender, receiver, clean_msg)) return;
+    BotChatReactor::ReactWhisper(sender, receiver, clean_msg);
 }
 
 void Module::OnGuildChat(Player* sender, uint64 guild_id, std::string const& msg)

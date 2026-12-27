@@ -3420,7 +3420,7 @@ uint64 BotBridge::ReportChat(Player* bot, Player* sender, std::string const& cha
         if (!from_bot && (channel == "party" || channel == "raid"))
             BotBridge::NoteRecentChat(scope_key, sender->GetName(), text);
     }
-    if (AnimaHooks::HasSocialObserveHook())
+    if (AnimaHooks::HasSocialObserveHook() || AnimaHooks::HasSocialDecisionHook())
     {
         AnimaHooks::SocialObserveEvent obs;
         obs.bot_guid = bot_id;
@@ -3457,12 +3457,76 @@ uint64 BotBridge::ReportChat(Player* bot, Player* sender, std::string const& cha
         obs.text = text.size() > 500 ? text.substr(0, 500) : text;
         obs.distance_yd = sender->GetMap() == bot->GetMap() ? bot->GetDistance(sender) : -1.0f;
         obs.from_is_bot = from_bot;
-        AnimaHooks::NotifySocialObserve(obs);
+        if (AnimaHooks::HasSocialObserveHook())
+            AnimaHooks::NotifySocialObserve(obs);
+        if (AnimaHooks::HasSocialDecisionHook() && !from_bot && !obs.in_instance)
+        {
+            auto const verdict = AnimaHooks::QuerySocialDecision(obs);
+            if (verdict.kind == AnimaHooks::DecisionKind::Deny)
+            {
+                TC_LOG_INFO("playerbot.v2", "[HodesAnima][Python] social.should_reply VETOED bot={} sender={} reason={}",
+                    obs.bot_name, obs.sender_name, verdict.reason);
+                return 0;
+            }
+        }
     }
     Write(e);
     if (g_chat.size() > 2048)
         g_chat.clear();
     g_chat[e.id] = ChatAsk{ bot_id, sender->GetName(), sender->GetGUID(), from_bot, channel, now_ms, 0, std::move(others) };
+    return e.id;
+}
+
+uint64 BotBridge::ReportPartyBroadcast(Player* bot, Player* sender, std::string const& channel, std::string const& text,
+                                       std::string const& peers, uint32 reply_budget)
+{
+    if (!ChatOn() || !bot || !sender)
+        return 0;
+    Event e;
+    e.type = "chat_in";
+    FillBot(e, bot, 0);
+    e.fields.emplace_back("channel", channel);
+    e.fields.emplace_back("from", sender->GetName());
+    e.fields.emplace_back("locale", ClientLocale(sender));
+    if (sender != bot)
+    {
+        e.fields.emplace_back("speaker_zone", AreaName(sender->GetZoneId()));
+        e.fields.emplace_back("speaker_area", AreaName(sender->GetAreaId()));
+        e.numbers.emplace_back("speaker_dist", sender->GetMap() == bot->GetMap() ? int64(bot->GetDistance(sender)) : -1);
+    }
+    e.numbers.emplace_back("from_is_bot", 0);
+    e.numbers.emplace_back("party_broadcast", 1);
+    e.numbers.emplace_back("party_reply_budget", int64(std::max<uint32>(1u, reply_budget)));
+    e.fields.emplace_back("party_peers", peers);
+    e.fields.emplace_back("text", text.size() > 500 ? text.substr(0, 500) : text);
+    uint32 const now_ms = GameTime::GetGameTimeMS();
+    BotId const bot_id = bot->GetGUID().GetCounter();
+    if (Services::Config().bridge().actions)
+    {
+        bool const owned = Services::Owners().GetOwner(bot_id).account_id != 0;
+        e.numbers.emplace_back("owned", owned ? 1 : 0);
+        e.numbers.emplace_back("from_is_owner", owned && OwnsBot(sender, bot_id) ? 1 : 0);
+        e.raw.emplace_back("near", BuildNear(bot, now_ms));
+        auto const& cfg = Services::Config().bridge();
+        RefreshAllowed(cfg);
+        e.raw.emplace_back("can", AllowedActsJson(MakeContext(cfg, bot, sender), g_allowed));
+        e.fields.emplace_back("carry", CarryText(bot));
+    }
+    if (std::string const doing = DoingText(bot); !doing.empty())
+        e.fields.emplace_back("doing", doing);
+    e.fields.emplace_back("social", SocialText(bot, sender));
+    e.fields.emplace_back("weather", WeatherWord(bot->GetMap() ? bot->GetMap()->GetZoneWeather(bot->GetZoneId()) : WEATHER_STATE_FINE));
+    e.fields.emplace_back("time_of_day", TimeOfDayWord());
+    std::string const scope_key = ScopeKeyFor(bot, channel);
+    if (!scope_key.empty())
+    {
+        if (std::string const rj = BuildRecentChatJson(scope_key, now_ms, sender->GetName(), text); !rj.empty())
+            e.raw.emplace_back("recent_chat", rj);
+    }
+    Write(e);
+    if (g_chat.size() > 2048)
+        g_chat.clear();
+    g_chat[e.id] = ChatAsk{ bot_id, sender->GetName(), sender->GetGUID(), false, channel, now_ms, 0, {} };
     return e.id;
 }
 

@@ -45,6 +45,10 @@ public:
     // one of them runs it (each with its own checks), while only `bot` answers.
     static uint64 ReportChat(Player* bot, Player* sender, std::string const& channel, std::string const& text, std::string const& prompt,
                              std::vector<BotId> const& group = {});
+    // World thread. Multi-bot party broadcast (ADR-013 A3): every targeted bot evaluates its own Soul decision independently,
+    // while `reply_budget` caps how many bots speak aloud in party chat.
+    static uint64 ReportPartyBroadcast(Player* bot, Player* sender, std::string const& channel, std::string const& text,
+                                       std::string const& peers, uint32 reply_budget);
     // World thread. A party / raid order the bot command parser does not know ("all go to the bank and wait"): to the program
     // when it answers chat with actions on, as a group order for `group` (one bot: an order to that bot only). False: not sent.
     static bool AskGroupOrder(Player* sender, std::vector<Player*> const& group, std::string const& channel, std::string const& text);

@@ -17,6 +17,7 @@
 #include <mutex>
 #include "StringFormat.h"
 #include "Bot/IdleRule.h"
+#include "Api/PlayerbotAnimaHooks.h"
 #include "Group/GroupSnapshot.h"
 #include "Bot/BotAI.h"
 #include "Bot/BotSnapshotView.h"
@@ -1015,7 +1016,28 @@ bool ReactToPasserbyFire(BotSnapshotView const& s, BotAI& ai,
     ai.note_action_retry(BotAI::ActionKind::GreetPlayer,
                          best.GetCounter(), now_ms);
     if (best_d2 <= 15.0f * 15.0f && urand(0, 1))
-        BotBridge::QueueGreet(s.bot_id(), best);
+    {
+        bool allow_greet = true;
+        if (AnimaHooks::HasSocialDecisionHook() && !s.is_in_dungeon() && !s.in_battleground())
+        {
+            AnimaHooks::SocialObserveEvent ev;
+            ev.bot_guid = s.bot_id();
+            ev.bot_name = s.name();
+            ev.spec = s.spec();
+            ev.level = s.level();
+            ev.in_combat = s.in_combat();
+            ev.in_instance = false;
+            ev.in_group = s.in_group();
+            ev.hook_name = "social.should_greet";
+            ev.channel = "say";
+            ev.distance_yd = std::sqrt(best_d2);
+            auto const verdict = AnimaHooks::QuerySocialDecision(ev);
+            if (verdict.kind == AnimaHooks::DecisionKind::Deny)
+                allow_greet = false;
+        }
+        if (allow_greet)
+            BotBridge::QueueGreet(s.bot_id(), best);
+    }
     ai.set_last_rule_fired("idle:react_to_passerby");
     return true;
 }

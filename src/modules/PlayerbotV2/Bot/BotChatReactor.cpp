@@ -9,6 +9,7 @@
 #include "BotConversation.h"
 #include "TownLife.h"
 #include "../Api/BotLanguage.h"
+#include "../Api/PlayerbotAnimaHooks.h"
 #include "../Fleet/GateDuels.h"
 #include "../Fleet/OwnerRegistry.h"
 #include "SocialMgr.h"
@@ -866,6 +867,54 @@ void BotChatReactor::ReactPartyModel(Player* sender, Group* group, std::string c
     if (candidates.empty()) return;
     if (s_party_talk.size() > 4096)
         s_party_talk.clear();
+
+    // ADR-013 A3: multi-bot party routing for natural PT-BR collective commands in open world
+    if (!raid_chat && heard.size() > 1 && BotBridge::ChatOn() &&
+        !(sender->GetMap() && sender->GetMap()->Instanceable()) &&
+        AnimaHooks::HasPartyRouteHook())
+    {
+        AnimaHooks::PartyRouteQuery rq;
+        rq.sender_name = sender->GetName();
+        rq.text = msg;
+        rq.in_instance = false;
+        for (auto const& [member, _ai] : heard)
+            rq.party_bot_names.push_back(member->GetName());
+        for (auto const& c : candidates)
+            if (c.named)
+                rq.mentioned_bots.push_back(c.bot->GetName());
+
+        auto const verdict = AnimaHooks::QueryPartyRoute(rq);
+        if (verdict.kind == AnimaHooks::DecisionKind::Policy &&
+            verdict.action_mode == "independent_soul_decision" &&
+            verdict.target_bots.size() > 1)
+        {
+            std::string peers;
+            for (auto const& n : verdict.target_bots)
+                peers += (peers.empty() ? "" : ", ") + n;
+
+            uint32 dispatched = 0;
+            for (auto const& [member, _ai] : heard)
+            {
+                bool targeted = false;
+                for (auto const& n : verdict.target_bots)
+                {
+                    if (n == member->GetName()) { targeted = true; break; }
+                }
+                if (!targeted) continue;
+                if (BotBridge::ReportPartyBroadcast(member, sender, "party", msg, peers, verdict.reply_budget))
+                {
+                    s_party_talk[talk_key(member)] = now_ms;
+                    ++dispatched;
+                }
+            }
+            if (dispatched > 0)
+            {
+                TC_LOG_INFO("playerbot.v2", "[HodesAnima][Python] party_broadcast dispatched={} budget={} sender={} text=\"{}\"",
+                    dispatched, verdict.reply_budget, sender->GetName(), msg);
+                return;
+            }
+        }
+    }
 
     // A bot named in the line answers (the first one named). Otherwise one bot answers PartyChance of the lines (maybe with a
     // second chiming in), and not again in this group for GroupCooldownMs.

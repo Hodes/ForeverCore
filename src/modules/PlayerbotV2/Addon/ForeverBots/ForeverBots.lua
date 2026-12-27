@@ -751,8 +751,10 @@ local function WhisperFilter(_, _, msg, author)
     if ForeverBotsDB.showChat then return false end
     if ConfirmText(msg, author) then return true end
     if Now() >= distSilentUntil or type(msg) ~= "string" then return false end
-    -- the server answers in the player's language: English, or the Russian line from Util/BotLocaleRu.cpp (written as bytes)
-    return strmatch(msg, "^Follow distance %d+ yards$") ~= nil or strmatch(msg, "^\208\148\208\184\209\129\209\130\208\176\208\189\209\134\208\184\209\143 \209\129\208\187\208\181\208\180\208\190\208\178\208\176\208\189\208\184\209\143: %d+ \209\143\209\128\208\180%.$") ~= nil
+    -- the server answers in the player's language: English, Russian (Util/BotLocaleRu.cpp), or Portuguese (Util/BotLocalePtBR.cpp)
+    return strmatch(msg, "^Follow distance %d+ yards$") ~= nil
+        or strmatch(msg, "^\208\148\208\184\209\129\209\130\208\176\208\189\209\134\208\184\209\143 \209\129\208\187\208\181\208\180\208\190\208\178\208\176\208\189\208\184\209\143: %d+ \209\143\209\128\208\180%.$") ~= nil
+        or strmatch(msg, "^Dist\195\162ncia de seguir %d+ metros$") ~= nil
 end
 local function OwnListFilter(_, _, msg, author)
     if msg ~= "assign list" and not (Now() < distSilentUntil and type(msg) == "string" and strmatch(msg, "^distance %d+$")) then
