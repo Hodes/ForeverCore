@@ -517,8 +517,9 @@ bool WalkToKnownHubGate(BotSnapshotView const& s, BotAI& ai,
     // (Bag-full handling lives in idle:bags_full_recover@710, which preempts.)
     // FIX 6 (group/owner exclusion): never pull a grouped bot toward a hub —
     // covers owner-following bots (owner's group) and all-bot groups alike.
-    // Solo autonomous bots (ungrouped) still relocate.
-    if (s.in_group()) return false;
+    // Exception (ADR-012 / Hodes Anima): FreeOpenWorld party led by a human allows autonomous questing.
+    bool const free_open_world_party = s.is_led_by_player() && ai.effective_party_mode(s) == BotAI::PartyMode::FreeOpenWorld;
+    if (s.in_group() && !free_open_world_party) return false;
     // Now that this rule sits at 700 (above the OOC maintenance band) it must
     // yield to a genuinely hurt bot so it heals before trekking. OOC heal is
     // benign to defer for a healthy-ish bot, but a <50% bot should not walk

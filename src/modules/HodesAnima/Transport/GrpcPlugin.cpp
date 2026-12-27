@@ -1,0 +1,538 @@
+#include "Transport/GrpcBridgeABI.h"
+#include "anima.grpc.pb.h"
+
+#include <grpcpp/grpcpp.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+
+#define HODES_API extern "C" __attribute__((visibility("default")))
+
+namespace {
+
+constexpr uint32_t kProtocolMajor = 1u;
+constexpr uint32_t kProtocolMinor = 0u;
+
+struct PluginConfig
+{
+    bool observe_only = true;
+    uint32_t realm_id = 1u;
+    uint32_t max_queue = 256u;
+    uint32_t reconnect_min_ms = 1000u;
+    uint32_t reconnect_max_ms = 15000u;
+    uint32_t heartbeat_interval_ms = 15000u;
+    std::string socket_target = "unix:///run/hodes-anima/anima.sock";
+    std::string server_adapter = "forevercore";
+    std::string contract_sha256 = "unknown";
+};
+
+std::mutex g_cfg_mtx;
+PluginConfig g_cfg;
+HodesGrpcLogFn g_log_fn = nullptr;
+
+std::atomic<bool> g_connected{ false };
+std::atomic<bool> g_started{ false };
+std::atomic<bool> g_stop{ false };
+std::atomic<uint64_t> g_reconnects{ 0 };
+std::atomic<uint64_t> g_sent{ 0 };
+std::atomic<uint64_t> g_received{ 0 };
+std::atomic<uint64_t> g_acks{ 0 };
+std::atomic<uint64_t> g_heartbeats_ok{ 0 };
+std::atomic<uint64_t> g_dropped{ 0 };
+std::atomic<uint64_t> g_errors{ 0 };
+std::atomic<uint64_t> g_seq{ 0 };
+
+std::mutex g_meta_mtx;
+std::string g_service_instance_id;
+std::string g_last_error;
+
+std::mutex g_queue_mtx;
+std::condition_variable g_queue_cv;
+std::deque<hodes::anima::v1::WorldEnvelope> g_outbox;
+std::thread g_worker;
+
+std::mutex g_ctx_mtx;
+grpc::ClientContext* g_active_ctx = nullptr;
+
+void CopyStr(char* dst, size_t dst_size, std::string const& src)
+{
+    if (!dst || dst_size == 0)
+        return;
+    size_t const n = std::min(dst_size - 1, src.size());
+    std::memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
+void EmitLog(int32_t level, std::string const& msg)
+{
+    if (g_log_fn)
+        g_log_fn(level, msg.c_str());
+}
+
+void SetLastError(std::string const& err)
+{
+    std::lock_guard<std::mutex> lk(g_meta_mtx);
+    g_last_error = err;
+}
+
+int64_t NowUnixMs()
+{
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+std::string MakeInstanceId()
+{
+    static std::string const id = [] {
+        std::random_device rd;
+        std::mt19937_64 gen(rd());
+        std::ostringstream oss;
+        oss << "ws-" << std::hex << gen();
+        return oss.str();
+    }();
+    return id;
+}
+
+std::string NextMessageId()
+{
+    uint64_t const seq = g_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    return MakeInstanceId() + "-" + std::to_string(seq);
+}
+
+PluginConfig FromC(HodesGrpcConfigC const* c)
+{
+    PluginConfig cfg;
+    if (!c)
+        return cfg;
+    cfg.observe_only = (c->observe_only != 0);
+    cfg.realm_id = c->realm_id ? c->realm_id : 1u;
+    cfg.max_queue = std::clamp<uint32_t>(c->max_queue ? c->max_queue : 256u, 16u, 4096u);
+    cfg.reconnect_min_ms = std::clamp<uint32_t>(c->reconnect_min_ms ? c->reconnect_min_ms : 1000u, 200u, 30000u);
+    cfg.reconnect_max_ms = std::clamp<uint32_t>(c->reconnect_max_ms ? c->reconnect_max_ms : 15000u, 1000u, 60000u);
+    cfg.heartbeat_interval_ms = std::clamp<uint32_t>(c->heartbeat_interval_ms ? c->heartbeat_interval_ms : 15000u, 1000u, 120000u);
+    if (c->socket_target[0] != '\0')
+        cfg.socket_target = c->socket_target;
+    if (c->server_adapter[0] != '\0')
+        cfg.server_adapter = c->server_adapter;
+    if (c->contract_sha256[0] != '\0')
+        cfg.contract_sha256 = c->contract_sha256;
+    return cfg;
+}
+
+void RunWorker()
+{
+    std::random_device rd;
+    std::mt19937 rng(rd());
+    uint32_t backoff_ms = 1000u;
+
+    while (!g_stop.load(std::memory_order_acquire))
+    {
+        PluginConfig cfg;
+        {
+            std::lock_guard<std::mutex> lk(g_cfg_mtx);
+            cfg = g_cfg;
+        }
+        backoff_ms = std::clamp(backoff_ms, cfg.reconnect_min_ms, cfg.reconnect_max_ms);
+
+        auto channel = grpc::CreateChannel(cfg.socket_target, grpc::InsecureChannelCredentials());
+        auto stub = hodes::anima::v1::AnimaGateway::NewStub(channel);
+
+        grpc::ClientContext ctx;
+        {
+            std::lock_guard<std::mutex> lk(g_ctx_mtx);
+            g_active_ctx = &ctx;
+        }
+
+        auto stream = stub->Connect(&ctx);
+        if (!stream)
+        {
+            {
+                std::lock_guard<std::mutex> lk(g_ctx_mtx);
+                g_active_ctx = nullptr;
+            }
+            g_errors.fetch_add(1, std::memory_order_relaxed);
+            SetLastError("Failed to open gRPC Connect stream");
+        }
+        else
+        {
+            hodes::anima::v1::WorldEnvelope hello_env;
+            auto* hdr = hello_env.mutable_header();
+            hdr->set_protocol_major(kProtocolMajor);
+            hdr->set_protocol_minor(kProtocolMinor);
+            hdr->set_instance_id(MakeInstanceId());
+            hdr->set_message_id(NextMessageId());
+            hdr->set_sent_at_unix_ms(NowUnixMs());
+
+            auto* hello = hello_env.mutable_hello();
+            hello->set_protocol_major(kProtocolMajor);
+            hello->set_protocol_minor(kProtocolMinor);
+            hello->set_server_adapter(cfg.server_adapter);
+            hello->set_realm_id(cfg.realm_id);
+            hello->set_instance_id(MakeInstanceId());
+            hello->set_contract_sha256(cfg.contract_sha256);
+            hello->set_observe_only(cfg.observe_only);
+            hello->add_capabilities("session_lifecycle");
+            hello->add_capabilities("soul_snapshot_v1");
+
+            bool handshake_ok = false;
+            uint32_t hb_interval_ms = cfg.heartbeat_interval_ms;
+
+            if (stream->Write(hello_env))
+            {
+                g_sent.fetch_add(1, std::memory_order_relaxed);
+                hodes::anima::v1::ServiceEnvelope reply;
+                if (stream->Read(&reply))
+                {
+                    g_received.fetch_add(1, std::memory_order_relaxed);
+                    if (reply.has_welcome() && reply.welcome().accepted())
+                    {
+                        handshake_ok = true;
+                        if (reply.welcome().heartbeat_interval_ms() >= 1000u)
+                            hb_interval_ms = reply.welcome().heartbeat_interval_ms();
+                        {
+                            std::lock_guard<std::mutex> lk(g_meta_mtx);
+                            g_service_instance_id = reply.welcome().service_instance_id();
+                            g_last_error.clear();
+                        }
+                        g_connected.store(true, std::memory_order_release);
+                        backoff_ms = cfg.reconnect_min_ms;
+                        std::ostringstream oss;
+                        oss << "[HodesAnima][gRPC] Connected to " << cfg.socket_target
+                            << " (welcome accepted, service=" << reply.welcome().service_instance_id()
+                            << ", observe_only=" << (reply.welcome().observe_only() ? 1 : 0)
+                            << ", proto=v" << reply.welcome().protocol_major()
+                            << "." << reply.welcome().protocol_minor() << ")";
+                        EmitLog(0, oss.str());
+                    }
+                    else
+                    {
+                        std::string const reason = reply.has_welcome()
+                            ? reply.welcome().reject_reason()
+                            : "unexpected first frame (expected Welcome)";
+                        g_errors.fetch_add(1, std::memory_order_relaxed);
+                        SetLastError("Handshake rejected: " + reason);
+                        EmitLog(1, "[HodesAnima][gRPC] Handshake rejected: " + reason);
+                    }
+                }
+                else
+                {
+                    SetLastError("Stream closed before Welcome");
+                }
+            }
+            else
+            {
+                SetLastError("Failed to send Hello (bridge offline?)");
+            }
+
+            if (handshake_ok)
+            {
+                std::atomic<bool> reader_done{ false };
+                std::thread reader([&stream, &reader_done]() {
+                    hodes::anima::v1::ServiceEnvelope env;
+                    while (stream->Read(&env))
+                    {
+                        g_received.fetch_add(1, std::memory_order_relaxed);
+                        if (env.has_ack())
+                            g_acks.fetch_add(1, std::memory_order_relaxed);
+                        else if (env.has_heartbeat())
+                            g_heartbeats_ok.fetch_add(1, std::memory_order_relaxed);
+                        else if (env.has_error())
+                        {
+                            g_errors.fetch_add(1, std::memory_order_relaxed);
+                            SetLastError(env.error().message());
+                        }
+                    }
+                    reader_done.store(true, std::memory_order_release);
+                    g_queue_cv.notify_all();
+                });
+
+                auto next_hb = std::chrono::steady_clock::now() + std::chrono::milliseconds(hb_interval_ms);
+                while (!g_stop.load(std::memory_order_acquire) && !reader_done.load(std::memory_order_acquire))
+                {
+                    hodes::anima::v1::WorldEnvelope item;
+                    bool has_item = false;
+                    {
+                        std::unique_lock<std::mutex> lk(g_queue_mtx);
+                        g_queue_cv.wait_until(lk, next_hb, [&] {
+                            return g_stop.load(std::memory_order_acquire) ||
+                                   reader_done.load(std::memory_order_acquire) ||
+                                   !g_outbox.empty();
+                        });
+                        if (!g_outbox.empty())
+                        {
+                            item = std::move(g_outbox.front());
+                            g_outbox.pop_front();
+                            has_item = true;
+                        }
+                    }
+
+                    if (g_stop.load(std::memory_order_acquire) || reader_done.load(std::memory_order_acquire))
+                        break;
+
+                    if (!has_item && std::chrono::steady_clock::now() >= next_hb)
+                    {
+                        auto* h = item.mutable_header();
+                        h->set_protocol_major(kProtocolMajor);
+                        h->set_protocol_minor(kProtocolMinor);
+                        h->set_instance_id(MakeInstanceId());
+                        h->set_message_id(NextMessageId());
+                        h->set_sent_at_unix_ms(NowUnixMs());
+                        auto* hb = item.mutable_heartbeat();
+                        hb->set_sent_at_unix_ms(NowUnixMs());
+                        hb->set_active_sessions(0);
+                        hb->set_queue_depth(0);
+                        has_item = true;
+                        next_hb = std::chrono::steady_clock::now() + std::chrono::milliseconds(hb_interval_ms);
+                    }
+
+                    if (has_item)
+                    {
+                        if (!stream->Write(item))
+                            break;
+                        g_sent.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+
+                stream->WritesDone();
+                if (g_stop.load(std::memory_order_acquire))
+                    ctx.TryCancel();
+                if (reader.joinable())
+                    reader.join();
+                (void)stream->Finish();
+                g_connected.store(false, std::memory_order_release);
+                if (!g_stop.load(std::memory_order_acquire))
+                    EmitLog(1, "[HodesAnima][gRPC] Disconnected from " + cfg.socket_target + "; will reconnect");
+            }
+            else
+            {
+                ctx.TryCancel();
+                (void)stream->Finish();
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(g_ctx_mtx);
+                g_active_ctx = nullptr;
+            }
+        }
+
+        if (g_stop.load(std::memory_order_acquire))
+            break;
+
+        g_reconnects.fetch_add(1, std::memory_order_relaxed);
+        std::uniform_int_distribution<uint32_t> jitter_dist(0u, std::max<uint32_t>(1u, backoff_ms / 4u));
+        uint32_t const sleep_ms = std::min(cfg.reconnect_max_ms, backoff_ms + jitter_dist(rng));
+        {
+            std::unique_lock<std::mutex> lk(g_queue_mtx);
+            g_queue_cv.wait_for(lk, std::chrono::milliseconds(sleep_ms), [&] {
+                return g_stop.load(std::memory_order_acquire);
+            });
+        }
+        backoff_ms = std::min(cfg.reconnect_max_ms, backoff_ms * 2u);
+    }
+
+    g_connected.store(false, std::memory_order_release);
+}
+
+} // namespace
+
+HODES_API void hodes_grpc_start(HodesGrpcConfigC const* cfg, HodesGrpcLogFn log_fn)
+{
+    try
+    {
+        g_log_fn = log_fn;
+        {
+            std::lock_guard<std::mutex> lk(g_cfg_mtx);
+            g_cfg = FromC(cfg);
+        }
+        bool expected = false;
+        if (!g_started.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+            return;
+        g_stop.store(false, std::memory_order_release);
+        g_worker = std::thread(RunWorker);
+    }
+    catch (...)
+    {
+        g_errors.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+HODES_API void hodes_grpc_shutdown()
+{
+    try
+    {
+        if (!g_started.exchange(false, std::memory_order_acq_rel))
+            return;
+        g_stop.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(g_ctx_mtx);
+            if (g_active_ctx != nullptr)
+                g_active_ctx->TryCancel();
+        }
+        g_queue_cv.notify_all();
+        if (g_worker.joinable())
+            g_worker.join();
+        {
+            std::lock_guard<std::mutex> lk(g_queue_mtx);
+            g_outbox.clear();
+        }
+        g_connected.store(false, std::memory_order_release);
+        EmitLog(0, "[HodesAnima][gRPC] Client shutdown cleanly");
+    }
+    catch (...)
+    {
+    }
+}
+
+HODES_API int32_t hodes_grpc_is_connected()
+{
+    return g_connected.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+HODES_API void hodes_grpc_get_stats(HodesGrpcStatsC* out)
+{
+    if (!out)
+        return;
+    std::memset(out, 0, sizeof(*out));
+    try
+    {
+        out->connected = g_connected.load(std::memory_order_acquire) ? 1 : 0;
+        {
+            std::lock_guard<std::mutex> lk(g_cfg_mtx);
+            out->observe_only = g_cfg.observe_only ? 1 : 0;
+        }
+        out->protocol_major = kProtocolMajor;
+        out->protocol_minor = kProtocolMinor;
+        out->reconnects = g_reconnects.load(std::memory_order_relaxed);
+        out->envelopes_sent = g_sent.load(std::memory_order_relaxed);
+        out->envelopes_received = g_received.load(std::memory_order_relaxed);
+        out->acks_received = g_acks.load(std::memory_order_relaxed);
+        out->heartbeats_ok = g_heartbeats_ok.load(std::memory_order_relaxed);
+        out->dropped_overflow = g_dropped.load(std::memory_order_relaxed);
+        out->errors = g_errors.load(std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(g_meta_mtx);
+            CopyStr(out->service_instance_id, sizeof(out->service_instance_id), g_service_instance_id);
+            CopyStr(out->last_error, sizeof(out->last_error), g_last_error);
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
+HODES_API void hodes_grpc_notify_session(uint64_t bot_guid, uint32_t account_id,
+                                         int32_t is_pool_account, char const* bot_name,
+                                         int32_t opened)
+{
+    try
+    {
+        if (!g_started.load(std::memory_order_acquire) || g_stop.load(std::memory_order_acquire))
+            return;
+
+        PluginConfig cfg;
+        {
+            std::lock_guard<std::mutex> lk(g_cfg_mtx);
+            cfg.server_adapter = g_cfg.server_adapter;
+            cfg.realm_id = g_cfg.realm_id;
+            cfg.max_queue = g_cfg.max_queue;
+        }
+
+        hodes::anima::v1::WorldEnvelope env;
+        auto* hdr = env.mutable_header();
+        hdr->set_protocol_major(kProtocolMajor);
+        hdr->set_protocol_minor(kProtocolMinor);
+        hdr->set_instance_id(MakeInstanceId());
+        hdr->set_message_id(NextMessageId());
+        hdr->set_sent_at_unix_ms(NowUnixMs());
+
+        auto* id = hdr->mutable_identity();
+        id->set_server_adapter(cfg.server_adapter);
+        id->set_realm_id(cfg.realm_id);
+        id->set_character_guid(bot_guid);
+        id->set_account_id(account_id);
+        id->set_account_kind(is_pool_account
+            ? hodes::anima::v1::ACCOUNT_KIND_POOL
+            : (account_id > 0 ? hodes::anima::v1::ACCOUNT_KIND_HUMAN : hodes::anima::v1::ACCOUNT_KIND_UNKNOWN));
+        id->set_character_name(bot_name ? bot_name : "");
+
+        if (opened)
+            env.mutable_session_opened();
+        else
+            env.mutable_session_closed()->set_reason("logout");
+
+        {
+            std::lock_guard<std::mutex> lk(g_queue_mtx);
+            if (g_outbox.size() >= cfg.max_queue)
+            {
+                g_dropped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            g_outbox.push_back(std::move(env));
+        }
+        g_queue_cv.notify_one();
+    }
+    catch (...)
+    {
+        g_errors.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+HODES_API int32_t hodes_grpc_probe_snapshot(HodesGrpcConfigC const* c_cfg, uint64_t bot_guid,
+                                            char const* bot_name, char* out_buf, uint32_t out_buf_size)
+{
+    try
+    {
+        PluginConfig cfg = FromC(c_cfg);
+        auto const t0 = std::chrono::steady_clock::now();
+        auto channel = grpc::CreateChannel(cfg.socket_target, grpc::InsecureChannelCredentials());
+        auto stub = hodes::anima::v1::AnimaGateway::NewStub(channel);
+
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
+
+        hodes::anima::v1::SnapshotRequest req;
+        auto* id = req.mutable_identity();
+        id->set_server_adapter(cfg.server_adapter);
+        id->set_realm_id(cfg.realm_id);
+        id->set_character_guid(bot_guid);
+        id->set_character_name(bot_name ? bot_name : "");
+
+        hodes::anima::v1::SoulSnapshot resp;
+        auto const status = stub->GetSoulSnapshot(&ctx, req, &resp);
+        auto const ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+
+        if (!status.ok())
+        {
+            CopyStr(out_buf, out_buf_size,
+                "gRPC probe FAILED: " + status.error_message() + " (" + std::to_string(ms) + "ms)");
+            return 0;
+        }
+        std::string msg = "gRPC probe OK: archetype=" + resp.archetype() +
+                          " soul_id=" + (resp.soul_id().empty() ? "-" : resp.soul_id()) +
+                          " rev=" + std::to_string(resp.revision()) +
+                          " (" + std::to_string(ms) + "ms)";
+        CopyStr(out_buf, out_buf_size, msg);
+        return 1;
+    }
+    catch (std::exception const& ex)
+    {
+        CopyStr(out_buf, out_buf_size, std::string("gRPC probe EXCEPTION: ") + ex.what());
+        return 0;
+    }
+    catch (...)
+    {
+        CopyStr(out_buf, out_buf_size, "gRPC probe EXCEPTION: unknown");
+        return 0;
+    }
+}

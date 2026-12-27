@@ -1,4 +1,4 @@
-﻿#include "Bot/WorldMountPace.h"
+#include "Bot/WorldMountPace.h"
 #include "Fleet/BotPool.h"
 #include "../WanderRule.h"
 #include "StateBase.h"
@@ -20348,9 +20348,11 @@ bool AutoactDispatch(BotSnapshotView const& s, BotAI& ai,
         // FIX 6 (group/owner exclusion): a grouped bot (owner-following or
         // all-bot group) must NOT be pulled to a hub by this rule — it would
         // scatter the group. Solo autonomous bots (ungrouped) still relocate.
+        // Exception (ADR-012 / Hodes Anima): FreeOpenWorld party led by a human allows autonomous questing.
+        bool const free_open_world_party = s.is_led_by_player() && ai.effective_party_mode(s) == BotAI::PartyMode::FreeOpenWorld;
         if (!_prof_mode && !has_same_map_turnin && !s.objective_is_relocation() &&
             // Scoon's Polestar patch: a self bot leading its own group of bots (questing on) goes hub to hub, the group follows it.
-            (!s.in_group() || s.raw().self_leads_group) && (Services::Config().world_questing() || !s.is_free_world_bot() || s.raw().self_bot) &&
+            (!s.in_group() || s.raw().self_leads_group || free_open_world_party) && (Services::Config().world_questing() || !s.is_free_world_bot() || s.raw().self_bot) &&
             // Scoon 2026-12-01: not while a self bot's Polestar guide steers (it walks the bot to the guide's giver itself).
             !(s.raw().self_bot && s.raw().guide.active && !s.raw().guide.allow_native && s.raw().guide.act != GuideAct::Grind) &&
             (s.raw().quest_log.quests.empty() || nothing_local))

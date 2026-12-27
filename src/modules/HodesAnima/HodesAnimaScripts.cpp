@@ -1,5 +1,6 @@
 #include "Movement/HodesAnimaMovement.h"
 #include "Runtime/AnimaPythonRuntime.h"
+#include "Transport/GrpcClient.h"
 
 #include "Chat.h"
 #include "ChatCommand.h"
@@ -16,6 +17,15 @@ using namespace Trinity::ChatCommands;
 
 namespace {
 
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+void OnSessionLifecycleDispatch(uint64 bot_guid, uint32 account_id, bool is_pool_account,
+                                char const* bot_name, bool opened)
+{
+    HodesAnima::Runtime::OnSessionLifecycle(bot_guid, account_id, is_pool_account, bot_name, opened);
+    HodesAnima::Transport::NotifySessionLifecycle(bot_guid, account_id, is_pool_account, bot_name, opened);
+}
+#endif
+
 class hodes_anima_world : public WorldScript
 {
 public:
@@ -25,6 +35,7 @@ public:
     {
         HodesAnima::Movement::ReloadConfig();
         HodesAnima::Runtime::ReloadConfig();
+        HodesAnima::Transport::ReloadConfig();
         if (reload && HodesAnima::Runtime::IsRunning())
         {
             std::string summary;
@@ -37,6 +48,7 @@ public:
     {
         HodesAnima::Movement::ReloadConfig();
         HodesAnima::Runtime::ReloadConfig();
+        HodesAnima::Transport::ReloadConfig();
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
         Playerbot::BotMovement::RegisterRouteModifier(&HodesAnima::Movement::ApplyRouteVariation);
         Playerbot::BotMovement::RegisterJumpRateModifier(&HodesAnima::Movement::ModifyJumpRate);
@@ -45,9 +57,10 @@ public:
         Playerbot::AnimaHooks::RegisterSocialDecisionHook(&HodesAnima::Runtime::DecideSocial);
         Playerbot::AnimaHooks::RegisterPartyRouteHook(&HodesAnima::Runtime::DecidePartyRoute);
         Playerbot::AnimaHooks::RegisterCombatRuleHook(&HodesAnima::Runtime::DecideCombatRule);
-        Playerbot::AnimaHooks::RegisterSessionLifecycleHook(&HodesAnima::Runtime::OnSessionLifecycle);
+        Playerbot::AnimaHooks::RegisterSessionLifecycleHook(&OnSessionLifecycleDispatch);
 #endif
         HodesAnima::Runtime::Start();
+        HodesAnima::Transport::Start();
         TC_LOG_INFO("server.loading",
             "[HodesAnima] Module initialized (Movement.Enable={}, RoadLateralMaxYards={:.2f}, JumpPersonality={}, FaceOnChat={})",
             HodesAnima::Movement::IsEnabled(),
@@ -65,6 +78,7 @@ public:
         Playerbot::AnimaHooks::RegisterCombatRuleHook(nullptr);
         Playerbot::AnimaHooks::RegisterSessionLifecycleHook(nullptr);
 #endif
+        HodesAnima::Transport::Shutdown();
         HodesAnima::Runtime::Shutdown();
     }
 };
@@ -94,10 +108,11 @@ public:
     {
         static ChatCommandTable subTable =
         {
-            { "status",   HandleStatus,   rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
-            { "reload",   HandleReload,   rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
-            { "probe",    HandleProbe,    rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
-            { "selftest", HandleSelfTest, rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
+            { "status",     HandleStatus,    rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
+            { "reload",     HandleReload,    rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
+            { "probe",      HandleProbe,     rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
+            { "selftest",   HandleSelfTest,  rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
+            { "grpc-probe", HandleGrpcProbe, rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
         };
         static ChatCommandTable rootTable =
         {
@@ -141,7 +156,36 @@ public:
             st.p99_us);
         if (!st.last_error.empty())
             handler->PSendSysMessage("[HodesAnima] last_error: {}", st.last_error);
+
+        auto const gst = HodesAnima::Transport::GetStats();
+        handler->PSendSysMessage(
+            "[HodesAnima][gRPC] built={} enabled={} connected={} observe={} target={} proto=v{}.{} service={} sent/recv/ack/hb={}/{}/{}/{} reconnects={} dropped={} errors={}",
+            gst.compiled_with_grpc ? 1 : 0,
+            gst.enabled ? 1 : 0,
+            gst.connected ? 1 : 0,
+            gst.observe_only ? 1 : 0,
+            gst.target,
+            gst.protocol_major,
+            gst.protocol_minor,
+            gst.service_instance_id.empty() ? "-" : gst.service_instance_id,
+            gst.envelopes_sent,
+            gst.envelopes_received,
+            gst.acks_received,
+            gst.heartbeats_ok,
+            gst.reconnects,
+            gst.dropped_overflow,
+            gst.errors);
+        if (!gst.last_error.empty())
+            handler->PSendSysMessage("[HodesAnima][gRPC] last_error: {}", gst.last_error);
         return true;
+    }
+
+    static bool HandleGrpcProbe(ChatHandler* handler)
+    {
+        std::string summary;
+        bool const ok = HodesAnima::Transport::SendProbeSnapshot(1u, "ProbeBot", summary);
+        handler->PSendSysMessage("[HodesAnima] {}", summary);
+        return ok;
     }
 
     static bool HandleReload(ChatHandler* handler)

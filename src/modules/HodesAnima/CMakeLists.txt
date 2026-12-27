@@ -9,6 +9,7 @@ endif()
 add_library(hodes-anima STATIC
   Movement/HodesAnimaMovement.cpp
   Runtime/AnimaPythonRuntime.cpp
+  Transport/GrpcClient.cpp
   HodesAnimaScripts.cpp
 )
 
@@ -47,6 +48,85 @@ if(BUILD_HODES_ANIMA_PYTHON)
       HODES_ANIMA_WITH_PYTHON=1
   )
   message(STATUS "HodesAnima embedded Python runtime enabled (Python ${Python3_VERSION})")
+endif()
+
+if(BUILD_HODES_ANIMA_GRPC)
+  find_package(PkgConfig REQUIRED)
+  find_package(Threads REQUIRED)
+  pkg_check_modules(HODES_GRPC REQUIRED IMPORTED_TARGET grpc++ protobuf)
+  find_program(HODES_PROTOC NAMES protoc REQUIRED)
+  find_program(HODES_GRPC_CPP_PLUGIN NAMES grpc_cpp_plugin REQUIRED)
+
+  set(HODES_PROTO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/proto")
+  set(HODES_PROTO_FILE "${HODES_PROTO_DIR}/anima.proto")
+  set(HODES_PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+  file(MAKE_DIRECTORY "${HODES_PROTO_GEN_DIR}")
+
+  set(HODES_PROTO_SHA "unknown")
+  if(EXISTS "${HODES_PROTO_DIR}/PROTO_SHA256")
+    file(STRINGS "${HODES_PROTO_DIR}/PROTO_SHA256" HODES_PROTO_SHA_LINES LIMIT_COUNT 1)
+    if(HODES_PROTO_SHA_LINES)
+      list(GET HODES_PROTO_SHA_LINES 0 HODES_PROTO_SHA)
+      string(STRIP "${HODES_PROTO_SHA}" HODES_PROTO_SHA)
+    endif()
+  endif()
+
+  set(HODES_PROTO_PB_H "${HODES_PROTO_GEN_DIR}/anima.pb.h")
+  set(HODES_PROTO_PB_CC "${HODES_PROTO_GEN_DIR}/anima.pb.cc")
+  set(HODES_PROTO_GRPC_H "${HODES_PROTO_GEN_DIR}/anima.grpc.pb.h")
+  set(HODES_PROTO_GRPC_CC "${HODES_PROTO_GEN_DIR}/anima.grpc.pb.cc")
+
+  add_custom_command(
+    OUTPUT "${HODES_PROTO_PB_H}" "${HODES_PROTO_PB_CC}" "${HODES_PROTO_GRPC_H}" "${HODES_PROTO_GRPC_CC}"
+    COMMAND "${HODES_PROTOC}"
+      -I "${HODES_PROTO_DIR}"
+      --cpp_out="${HODES_PROTO_GEN_DIR}"
+      --grpc_out="${HODES_PROTO_GEN_DIR}"
+      --plugin=protoc-gen-grpc="${HODES_GRPC_CPP_PLUGIN}"
+      "${HODES_PROTO_FILE}"
+    DEPENDS "${HODES_PROTO_FILE}"
+    COMMENT "Generating C++ Protobuf/gRPC stubs for HodesAnima (anima.proto)"
+  )
+
+  # Isolated SHARED plugin: keeps system protobuf 3.21 / gRPC++ completely separate
+  # from TrinityCore's vendored protobuf 2.6.1 inside worldserver.
+  add_library(hodes_anima_grpc SHARED
+    Transport/GrpcPlugin.cpp
+    "${HODES_PROTO_PB_CC}"
+    "${HODES_PROTO_GRPC_CC}"
+  )
+  target_include_directories(hodes_anima_grpc
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}"
+      "${HODES_PROTO_GEN_DIR}"
+  )
+  target_compile_options(hodes_anima_grpc
+    PRIVATE
+      -fvisibility=hidden
+  )
+  set_target_properties(hodes_anima_grpc
+    PROPERTIES
+      CXX_STANDARD 20
+      CXX_STANDARD_REQUIRED ON
+  )
+  target_link_libraries(hodes_anima_grpc
+    PRIVATE
+      PkgConfig::HODES_GRPC
+      Threads::Threads
+  )
+  install(TARGETS hodes_anima_grpc LIBRARY DESTINATION lib)
+
+  add_dependencies(hodes-anima hodes_anima_grpc)
+  target_link_libraries(hodes-anima
+    PRIVATE
+      ${CMAKE_DL_LIBS}
+  )
+  target_compile_definitions(hodes-anima
+    PRIVATE
+      HODES_ANIMA_WITH_GRPC=1
+      HODES_ANIMA_PROTO_SHA256="${HODES_PROTO_SHA}"
+  )
+  message(STATUS "HodesAnima isolated gRPC plugin enabled (libhodes_anima_grpc.so, proto sha=${HODES_PROTO_SHA})")
 endif()
 
 trinity_add_module(hodes-anima AddSC_hodes_anima)
