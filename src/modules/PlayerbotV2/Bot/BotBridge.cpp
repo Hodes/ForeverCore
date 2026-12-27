@@ -19,6 +19,7 @@
 #include "../Api/PlayerbotAPI.h"
 #include "../Api/BotTradeShop.h"
 #include "../Diagnostics/ScenarioHuman.h"
+#include "../Fleet/BotAccountMgr.h"
 #include "../Fleet/BotGuildCharter.h"
 #include "../Fleet/BotPool.h"
 #include "World/ZonePicker.h"
@@ -454,7 +455,13 @@ void FillBot(Event& e, Player* p, uint32 quest_id)
     e.bot = p->GetName();
     e.guid = p->GetGUID().GetCounter();
     if (WorldSession const* sess = p->GetSession())
-        e.numbers.emplace_back("account", int64(sess->GetAccountId()));
+    {
+        uint32 const acct = sess->GetAccountId();
+        e.numbers.emplace_back("account", int64(acct));
+        e.fields.emplace_back("account_kind", acct > 0 ? (Services::Accounts().is_pool_account(acct) ? "pool" : "human") : "unknown");
+    }
+    else
+        e.fields.emplace_back("account_kind", "unknown");
     e.cls = ClassName(p->GetClass());
     e.race = RaceName(p->GetRace());
     e.level = p->GetLevel();
