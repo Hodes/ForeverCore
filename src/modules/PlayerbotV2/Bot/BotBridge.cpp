@@ -283,6 +283,164 @@ std::string AreaName(uint32 area_id)
     return {};
 }
 
+std::string LocalizedQuestTitle(uint32 quest_id)
+{
+    Quest const* qt = sObjectMgr->GetQuestTemplate(quest_id);
+    if (!qt)
+        return {};
+    std::string title = qt->GetLogTitle();
+    if (QuestTemplateLocale const* ql = sObjectMgr->GetQuestLocale(quest_id))
+        ObjectMgr::GetLocaleString(ql->LogTitle, sWorld->GetDefaultDbcLocale(), title);
+    return title;
+}
+
+std::string LocalizedCreatureEntryName(uint32 entry)
+{
+    CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(entry);
+    if (!ct)
+        return {};
+    std::string name = ct->Name;
+    if (CreatureLocale const* cl = sObjectMgr->GetCreatureLocale(entry))
+        ObjectMgr::GetLocaleString(cl->Name, sWorld->GetDefaultDbcLocale(), name);
+    return name;
+}
+
+std::string LocalizedObjectName(WorldObject const* wo)
+{
+    if (!wo)
+        return {};
+    if (Unit const* u = wo->ToUnit())
+    {
+        if (Creature const* c = u->ToCreature())
+        {
+            std::string loc = c->GetNameForLocaleIdx(sWorld->GetDefaultDbcLocale());
+            if (!loc.empty())
+                return loc;
+        }
+    }
+    return wo->GetName();
+}
+
+std::string FirstQuestEnderName(uint32 quest_id)
+{
+    auto bounds = sObjectMgr->GetCreatureQuestInvolvedRelationReverseBounds(quest_id);
+    for (auto const& [qid, entry] : bounds)
+    {
+        (void)qid;
+        std::string n = LocalizedCreatureEntryName(entry);
+        if (!n.empty())
+            return n;
+    }
+    return {};
+}
+
+bool FindNearestQuestEnderSpawn(Player const* bot, uint32 quest_id, float& out_x, float& out_y, float& out_z, std::string& out_name)
+{
+    if (!bot || !bot->GetMap())
+        return false;
+    std::unordered_set<uint32> entries;
+    auto bounds = sObjectMgr->GetCreatureQuestInvolvedRelationReverseBounds(quest_id);
+    for (auto const& [qid, entry] : bounds)
+    {
+        (void)qid;
+        entries.insert(entry);
+    }
+    if (entries.empty())
+        return false;
+
+    uint32 const map_id = bot->GetMapId();
+    float best_d2 = -1.0f;
+    uint32 best_entry = 0;
+    for (auto const& [spawn_id, data] : sObjectMgr->GetAllCreatureData())
+    {
+        if (data.mapId != map_id || !entries.contains(data.id))
+            continue;
+        float const dx = data.spawnPoint.GetPositionX() - bot->GetPositionX();
+        float const dy = data.spawnPoint.GetPositionY() - bot->GetPositionY();
+        float const d2 = dx * dx + dy * dy;
+        if (best_d2 < 0.0f || d2 < best_d2)
+        {
+            best_d2 = d2;
+            best_entry = data.id;
+            out_x = data.spawnPoint.GetPositionX();
+            out_y = data.spawnPoint.GetPositionY();
+            out_z = data.spawnPoint.GetPositionZ();
+        }
+    }
+    if (best_d2 < 0.0f)
+        return false;
+    out_name = LocalizedCreatureEntryName(best_entry);
+    if (out_name.empty())
+        out_name = "quest NPC";
+    return true;
+}
+
+// ---- Shared lightweight recent-chat ring buffer (per channel scope) ----
+struct RecentChatEntry
+{
+    std::string who;
+    std::string text;
+    uint32      ms = 0;
+};
+std::mutex g_recent_chat_mtx;
+std::unordered_map<std::string, std::deque<RecentChatEntry>> g_recent_chat;
+
+std::string TruncateUtf8(std::string const& s, std::size_t max_bytes)
+{
+    if (s.size() <= max_bytes)
+        return s;
+    std::size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80)
+        --n;
+    return s.substr(0, n);
+}
+
+std::string ScopeKeyFor(Player const* bot, std::string const& channel)
+{
+    if (!bot)
+        return {};
+    if (channel == "general")
+        return "ch:" + std::to_string(uint32(bot->GetTeam())) + ":1:" + std::to_string(bot->GetZoneId());
+    if (channel == "trade")
+        return "ch:" + std::to_string(uint32(bot->GetTeam())) + ":2:0";
+    if (channel == "lfg")
+        return "ch:" + std::to_string(uint32(bot->GetTeam())) + ":lfg:0";
+    if (channel == "guild")
+        return bot->GetGuildId() ? ("guild:" + std::to_string(bot->GetGuildId())) : std::string();
+    if (channel == "party" || channel == "raid")
+        return bot->GetGroup() ? ("grp:" + std::to_string(bot->GetGroup()->GetGUID().GetCounter())) : std::string();
+    if (channel == "say" || channel == "yell")
+        return "say:" + std::to_string(bot->GetMapId()) + ":" + std::to_string(bot->GetAreaId() ? bot->GetAreaId() : bot->GetZoneId());
+    return {};
+}
+
+std::string BuildRecentChatJson(std::string const& scope_key, uint32 now_ms, std::string const& exclude_who, std::string const& exclude_text)
+{
+    if (scope_key.empty())
+        return {};
+    std::lock_guard<std::mutex> lk(g_recent_chat_mtx);
+    auto it = g_recent_chat.find(scope_key);
+    if (it == g_recent_chat.end() || it->second.empty())
+        return {};
+    std::string excl = TruncateUtf8(exclude_text, 140);
+    std::string out = "[";
+    int added = 0;
+    for (RecentChatEntry const& e : it->second)
+    {
+        if (now_ms - e.ms > 300000u)
+            continue;
+        if (!exclude_who.empty() && e.who == exclude_who && e.text == excl && now_ms - e.ms < 5000u)
+            continue;
+        if (added > 0)
+            out += ",";
+        uint32 const age_s = (now_ms >= e.ms) ? ((now_ms - e.ms) / 1000u) : 0u;
+        out += "{\"who\":\"" + JsonEscape(e.who) + "\",\"text\":\"" + JsonEscape(e.text) + "\",\"age_s\":" + std::to_string(age_s) + "}";
+        ++added;
+    }
+    out += "]";
+    return added > 0 ? out : std::string();
+}
+
 Player* FindBot(BotId id)
 {
     if (!Services::Registry().has(id))
@@ -358,8 +516,13 @@ void FillBot(Event& e, Player* p, uint32 quest_id)
                     }
                 }
                 if (q_count > 0) quests_json += ",";
-                quests_json += "{\"id\":" + std::to_string(q) + ",\"name\":\"" + JsonEscape(qt->GetLogTitle()) + "\",\"done\":" +
-                               (st == QUEST_STATUS_COMPLETE ? "1" : "0") + ",\"prog\":\"" + JsonEscape(prog) + "\"}";
+                std::string const qtitle = LocalizedQuestTitle(q);
+                std::string const ender = FirstQuestEnderName(q);
+                quests_json += "{\"id\":" + std::to_string(q) + ",\"name\":\"" + JsonEscape(qtitle) + "\",\"done\":" +
+                               (st == QUEST_STATUS_COMPLETE ? "1" : "0") + ",\"prog\":\"" + JsonEscape(prog) + "\"";
+                if (!ender.empty())
+                    quests_json += ",\"ender\":\"" + JsonEscape(ender) + "\"";
+                quests_json += "}";
                 ++q_count;
             }
         }
@@ -370,8 +533,7 @@ void FillBot(Event& e, Player* p, uint32 quest_id)
     if (quest_id)
     {
         e.quest_id = quest_id;
-        if (Quest const* q = sObjectMgr->GetQuestTemplate(quest_id))
-            e.quest_name = q->GetLogTitle();
+        e.quest_name = LocalizedQuestTitle(quest_id);
     }
 }
 
@@ -712,11 +874,14 @@ std::string BuildNear(Player* p, uint32 now_ms)
             continue;
         NearItem n;
         n.kind = "quest_giver";
-        n.name = wo->GetName();
+        n.name = LocalizedObjectName(wo);
         n.dist = d;
         for (uint32 q : quests)
-            if (Quest const* t = sObjectMgr->GetQuestTemplate(q))
-                n.quests.emplace_back(q, t->GetLogTitle());
+        {
+            std::string qt = LocalizedQuestTitle(q);
+            if (!qt.empty())
+                n.quests.emplace_back(q, std::move(qt));
+        }
         part.push_back(std::move(n));
         listed.push_back(guid);
     }
@@ -753,10 +918,11 @@ std::string BuildNear(Player* p, uint32 now_ms)
             if (d > (hostile ? hostile_yards : 40.0f))
                 continue;
             listed.push_back(u.guid);
+            std::string const uname = LocalizedObjectName(unit);
             if (hostile)
             {
                 // One entry per name: the nearest one, counting the rest.
-                auto same = std::find_if(v.begin(), v.end(), [&](NearItem const& o) { return o.name == unit->GetName(); });
+                auto same = std::find_if(v.begin(), v.end(), [&](NearItem const& o) { return o.name == uname; });
                 if (same != v.end())
                 {
                     ++same->count;
@@ -771,7 +937,7 @@ std::string BuildNear(Player* p, uint32 now_ms)
             }
             NearItem n;
             n.kind = hostile ? "hostile" : "npc";
-            n.name = unit->GetName();
+            n.name = uname;
             n.level = unit->GetLevel();
             n.dist = d;
             v.push_back(std::move(n));
@@ -1311,6 +1477,18 @@ std::string RunAction(ConfigReader::BridgeConfig const& cfg, Player* bot, Player
             Player* who = person(a.target);
             if (!who)
                 return person_missing(a.target);
+            if (who->GetMap() == bot->GetMap() && bot->GetMap() && !bot->GetMap()->Instanceable() && bot->GetDistance(who) > 50.0f)
+            {
+                g_leash.erase(id);
+                ai->exit_manual();
+                ai->set_owner_follow_order(false);
+                if (bot->GetGroup())
+                    ai->set_party_mode(BotAI::PartyMode::FreeOpenWorld, true);
+                ai->set_manual_travel(who->GetMapId(), who->GetPositionX(), who->GetPositionY(), who->GetPositionZ(), false);
+                ai->set_last_owner_name(who->GetName());
+                detail = "walking over to follow " + who->GetName();
+                return {};
+            }
             if (std::string w = close_to(who, 50.0f); !w.empty())
                 return w;
             g_leash.erase(id);
@@ -1616,6 +1794,43 @@ std::string RunAction(ConfigReader::BridgeConfig const& cfg, Player* bot, Player
             detail = JoinLines(lines);
             if (!lines.empty() && lines.front().rfind("I can't", 0) == 0)
                 return lines.front();
+            bool handed_any = false;
+            for (std::string const& l : lines)
+                if (l.rfind("Handing in:", 0) == 0) { handed_any = true; break; }
+            if (!handed_any && bot->GetMap() && !bot->GetMap()->Instanceable())
+            {
+                uint32 target_qid = 0;
+                if (a.quest && bot->GetQuestStatus(a.quest) == QUEST_STATUS_COMPLETE)
+                    target_qid = a.quest;
+                else
+                {
+                    for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+                    {
+                        uint32 const q = bot->GetQuestSlotQuestId(slot);
+                        if (q && bot->GetQuestStatus(q) == QUEST_STATUS_COMPLETE)
+                        {
+                            target_qid = q;
+                            break;
+                        }
+                    }
+                }
+                float ex = 0.0f, ey = 0.0f, ez = 0.0f;
+                std::string ename;
+                if (target_qid && FindNearestQuestEnderSpawn(bot, target_qid, ex, ey, ez, ename))
+                {
+                    g_leash.erase(id);
+                    ai->exit_manual();
+                    ai->set_owner_follow_order(false);
+                    if (bot->GetGroup())
+                        ai->set_party_mode(BotAI::PartyMode::FreeOpenWorld, true);
+                    ai->set_manual_travel(bot->GetMapId(), ex, ey, ez, false);
+                    if (speaker)
+                        ai->set_last_owner_name(speaker->GetName());
+                    CompanionQuest::ArmLatch(id, CompanionQuest::Latch::TurnInAll, now_ms, 180000u);
+                    detail = "walking to " + ename + " to turn in " + LocalizedQuestTitle(target_qid);
+                    return {};
+                }
+            }
             return {};
         }
         case Act::DropQuest:
@@ -2151,6 +2366,12 @@ void HandleReplies(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
                     g_talk_said.clear();
                 g_talk_said[ask.talk_key].emplace_back(bot_name, text);
             }
+            if (Player* p = FindBot(bot))
+            {
+                std::string const sk = ScopeKeyFor(p, channel);
+                if (!sk.empty())
+                    BotBridge::NoteRecentChat(sk, bot_name, text);
+            }
             Say(bot, channel, to, std::move(text), now_ms, r.delay_ms);
         }
     }
@@ -2520,6 +2741,8 @@ uint64 WriteChannelTalk(ConfigReader::BridgeConfig const& cfg, Player* bot, uint
     if (cfg.swearing)
         e.numbers.emplace_back("swearing", 1);
     e.fields.emplace_back("time_of_day", TimeOfDayWord());
+    if (std::string const rj = BuildRecentChatJson(ScopeKeyFor(bot, ChannelWord(channel_id)), now_ms, std::string(), std::string()); !rj.empty())
+        e.raw.emplace_back("recent_chat", rj);
     Write(e);
     if (g_chat.size() > 2048)
         g_chat.clear();
@@ -2577,9 +2800,12 @@ void WritePost(ConfigReader::BridgeConfig const& cfg, Post const& p, uint32 now_
         return;
     if (cfg.audience_gate && !HasRealChannelListener(uint32(bot->GetTeam()), p.channel_id, bot->GetZoneId()))
         return;
-    std::string scene = fmt::format("You are in {}. You write ONE post in the {} channel, the way players post there: short, with the "
-        "usual shorthand when it fits (WTS, WTB, LFM, LFG, LF1M, pst, PM me, any1, ty). What it is about: {}.", AreaName(bot->GetZoneId()),
-        ChannelTitle(p.channel_id), p.detail);
+    std::string scene = (p.what == "chat")
+        ? fmt::format("You are in {}. Write ONE short natural line in the {} channel grounded in your active goals, current quests, recent activities, or the recent conversation. Details: {}.",
+                      AreaName(bot->GetZoneId()), ChannelTitle(p.channel_id), p.detail)
+        : fmt::format("You are in {}. You write ONE post in the {} channel, the way players post there: short, with the "
+                      "usual shorthand when it fits (WTS, WTB, LFM, LFG, LF1M, pst, PM me, any1, ty). What it is about: {}.",
+                      AreaName(bot->GetZoneId()), ChannelTitle(p.channel_id), p.detail);
     // The quote marks are escaped: without them the model read the code's own words and wrote "p.link_name" in Trade (PC 2026-11-09).
     if (!p.link_name.empty())
         scene += " Write the name \"" + p.link_name + "\" exactly like that, once.";
@@ -2620,6 +2846,16 @@ void DrainTravelArrived()
         e.numbers.emplace_back("dest_map", int64(ta.map_id));
         e.detail = fmt::format("arrived at ({:.0f}, {:.0f})", ta.x, ta.y);
         Write(e);
+        // If carrying any completed quest, re-arm TurnInAll so the bot hands it in upon reaching the ender.
+        for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+        {
+            uint32 const q = bot->GetQuestSlotQuestId(slot);
+            if (q && bot->GetQuestStatus(q) == QUEST_STATUS_COMPLETE)
+            {
+                CompanionQuest::ArmLatch(ta.bot, CompanionQuest::Latch::TurnInAll, GameTime::GetGameTimeMS(), 45000u);
+                break;
+            }
+        }
         TC_LOG_INFO("playerbot.v2", "[bridge] travel_arrived {} at map={} ({:.0f},{:.0f})", bot->GetName(), ta.map_id, ta.x, ta.y);
     }
 }
@@ -2705,8 +2941,9 @@ std::string FinishPost(BotId bot, PostAsk const& post, std::string text, uint32 
         g_last_post.clear();
     g_last_post[bot] = LastPost{ ChannelTitle(post.channel_id), plain, now_ms };
     NoteRecentPost(ChannelKey(uint32(p->GetTeam()), post.channel_id, p->GetZoneId()), p->GetName(), plain);
-    // Two posts in five get an answer from another bot of the side, 10 to 40 s later.
-    if (urand(0, 4) < 2 && g_post_answers.size() < 16)
+    BotBridge::NoteRecentChat(ScopeKeyFor(p, ChannelWord(post.channel_id)), p->GetName(), plain);
+    // One post in five (20%) gets an answer from another bot of the side, 10 to 40 s later.
+    if (urand(0, 4) == 0 && g_post_answers.size() < 16)
         g_post_answers.push_back(PostAnswer{ now_ms + urand(10000, 40000), bot, p->GetName(), plain, post.channel_id, uint32(p->GetTeam()),
                                              p->GetZoneId(), uint8(p->GetLevel()) });
     return text;
@@ -2734,6 +2971,7 @@ void DrainSaid(uint32 now_ms)
             g_last_post.clear();
         g_last_post[s.bot] = LastPost{ ChannelTitle(s.channel_id), plain, now_ms };
         NoteRecentPost(ChannelKey(uint32(p->GetTeam()), s.channel_id, p->GetZoneId()), p->GetName(), plain);
+        BotBridge::NoteRecentChat(ScopeKeyFor(p, ChannelWord(s.channel_id)), p->GetName(), plain);
         if (urand(1, 100) <= s.answer_pct && g_post_answers.size() < 16)
             g_post_answers.push_back(PostAnswer{ now_ms + urand(8000, 25000), s.bot, p->GetName(), plain, s.channel_id,
                                                  uint32(p->GetTeam()), p->GetZoneId(), uint8(p->GetLevel()), s.set_piece });
@@ -2971,6 +3209,8 @@ bool BotBridge::AskTalk(Player* bot, std::string const& scene, std::string const
         e.numbers.emplace_back("swearing", 1);
     e.fields.emplace_back("weather", WeatherWord(bot->GetMap() ? bot->GetMap()->GetZoneWeather(bot->GetZoneId()) : WEATHER_STATE_FINE));
     e.fields.emplace_back("time_of_day", TimeOfDayWord());
+    if (std::string const rj = BuildRecentChatJson(ScopeKeyFor(bot, "say"), now_ms, std::string(), std::string()); !rj.empty())
+        e.raw.emplace_back("recent_chat", rj);
     Write(e);
     if (g_chat.size() > 2048)
         g_chat.clear();
@@ -3131,7 +3371,7 @@ uint64 BotBridge::ReportChat(Player* bot, Player* sender, std::string const& cha
         e.numbers.emplace_back("from_is_owner", owned && OwnsBot(sender, bot_id) ? 1 : 0);
         if (Unit* sel = sender->GetSelectedUnit(); sel && sel != bot && sel != sender && sel->IsInMap(bot))
         {
-            e.fields.emplace_back("speaker_target", sel->GetName());
+            e.fields.emplace_back("speaker_target", LocalizedObjectName(sel));
             e.fields.emplace_back("speaker_target_kind", sel->GetTypeId() == TYPEID_PLAYER ? "player"
                                                        : bot->IsHostileTo(sel) ? "hostile" : bot->IsFriendlyTo(sel) ? "friendly" : "neutral");
         }
@@ -3164,6 +3404,14 @@ uint64 BotBridge::ReportChat(Player* bot, Player* sender, std::string const& cha
     // Small talk ("what's the weather like?"): the zone's weather and the server's time of day.
     e.fields.emplace_back("weather", WeatherWord(bot->GetMap() ? bot->GetMap()->GetZoneWeather(bot->GetZoneId()) : WEATHER_STATE_FINE));
     e.fields.emplace_back("time_of_day", TimeOfDayWord());
+    std::string const scope_key = ScopeKeyFor(bot, channel);
+    if (!scope_key.empty())
+    {
+        if (std::string const rj = BuildRecentChatJson(scope_key, now_ms, sender->GetName(), text); !rj.empty())
+            e.raw.emplace_back("recent_chat", rj);
+        if (!from_bot && (channel == "party" || channel == "raid"))
+            BotBridge::NoteRecentChat(scope_key, sender->GetName(), text);
+    }
     Write(e);
     if (g_chat.size() > 2048)
         g_chat.clear();
@@ -3271,6 +3519,20 @@ void BotBridge::NotifyTravelArrived(BotId bot, uint32 map_id, float x, float y)
     if (g_travel_arrived.size() >= 32)
         return;
     g_travel_arrived.push_back(TravelArrived{ bot, map_id, x, y });
+}
+
+void BotBridge::NoteRecentChat(std::string const& scope_key, std::string const& who, std::string const& text)
+{
+    if (scope_key.empty() || text.empty() || !Enabled())
+        return;
+    uint32 const now_ms = GameTime::GetGameTimeMS();
+    std::lock_guard<std::mutex> lk(g_recent_chat_mtx);
+    if (g_recent_chat.size() > 512)
+        g_recent_chat.clear();
+    std::deque<RecentChatEntry>& q = g_recent_chat[scope_key];
+    q.push_back(RecentChatEntry{ who, TruncateUtf8(text, 140), now_ms });
+    while (q.size() > 8)
+        q.pop_front();
 }
 
 void BotBridge::Update(uint32 now_ms)

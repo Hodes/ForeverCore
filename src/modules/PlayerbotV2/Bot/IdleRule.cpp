@@ -119,10 +119,28 @@ std::string_view IdleRuleRegistry::tick(BotSnapshotView const& s, BotAI& ai,
         if (!r.enabled) continue;
         if (!r.gate)    continue;
         if (r.self_need && (r.self_need & self_features) != r.self_need) continue;
-        // A bot in a group with a player (its owner, or the player who invited it) never runs world errands, but picks the herbs
-        // and ore near it once the owner said "gather on".
-        if (r.world_errand && (s.is_led_by_player() || follows_bot_leader) && !(r.owner_gather && s.is_led_by_player() && ai.gather_ordered()))
-            continue;
+        // A bot in a group with a player (its owner, or the player who invited it) follows PartyMode outside instances:
+        // FreeOpenWorld allows world errands (except hearth/capital bag runs); Orbit allows local errands when not returning;
+        // Controlled (and all instances/raids/BGs) keeps the strict behavior (gather only when ordered).
+        if (r.world_errand && (s.is_led_by_player() || follows_bot_leader))
+        {
+            bool allow_errand = (r.owner_gather && s.is_led_by_player() && ai.gather_ordered());
+            if (!allow_errand && s.is_led_by_player() && !follows_bot_leader)
+            {
+                BotAI::PartyMode const pmode = ai.effective_party_mode(s);
+                if (pmode == BotAI::PartyMode::FreeOpenWorld)
+                {
+                    allow_errand = (r.name != "idle:bag_hearth" && r.name != "idle:swim_stuck_hearth" && r.name != "idle:capital_bag_run");
+                }
+                else if (pmode == BotAI::PartyMode::Orbit && !ai.orbit_returning())
+                {
+                    allow_errand = (r.name == "idle:gather" || r.name == "idle:loot_chest" || r.name == "idle:quest_accept" ||
+                                    r.name == "idle:quest_turnin" || r.name == "idle:fidget" || r.name == "idle:ambient_sit");
+                }
+            }
+            if (!allow_errand)
+                continue;
+        }
         // No errand (bag run, vendor, walk to a hub) while fighting or with a victim (auto-attack target): a full-bag bot used to walk off mid-fight.
         if (r.world_errand && !r.fight_exempt && (s.in_combat() || !s.victim().IsEmpty())) continue;
         if (r.quest_seek && !Services::Config().world_questing() && s.is_free_world_bot() && !s.raw().self_bot) continue;   // a self bot quests (Scoon)

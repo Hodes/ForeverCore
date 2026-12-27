@@ -322,6 +322,10 @@ void ConfigReader::apply_from_loaded_config()
         b.talk_player_range  = std::clamp(float(c.GetFloatDefault("Playerbot.Bridge.TalkPlayerRange", 35.0f, true)), 5.0f, 200.0f);
         b.guild_chat         = c.GetBoolDefault("Playerbot.Bridge.GuildChat", true, true);
         b.channel_replies    = c.GetBoolDefault("Playerbot.Bridge.ChannelReplies", true, true);
+        b.channel_sender_cooldown_ms  = num("Playerbot.Bridge.ChannelSenderCooldownMs", 20000, 0, 600000);
+        b.channel_cooldown_ms         = num("Playerbot.Bridge.ChannelCooldownMs", 25000, 0, 600000);
+        b.channel_mention_cooldown_ms = num("Playerbot.Bridge.ChannelMentionCooldownMs", 5000, 0, 120000);
+        b.channel_continue_window_sec = num("Playerbot.Bridge.ChannelContinueWindowSec", 90, 0, 600);
         b.delegate_refusal   = c.GetBoolDefault("Playerbot.Bridge.DelegateRefusal", true, true);
         b.open_world_free_party = c.GetBoolDefault("Playerbot.Bridge.OpenWorldFreeParty", true, true);
         b.actions                = c.GetBoolDefault("Playerbot.Bridge.Actions.Enable", false, true);

@@ -1,4 +1,4 @@
-﻿// Playerbot V2 - Module entry implementation
+// Playerbot V2 - Module entry implementation
 // All TrinityCore hook surfaces from PlayerbotV2.h are wired here. Some carry
 // dispatch (login/logout register the bot; OnDeath taps loot; DamageTaken /
 // HealReceived push event-bus entries; Whisper routes through the command
@@ -4312,6 +4312,8 @@ void Module::OnGuildChat(Player* sender, uint64 guild_id, std::string const& msg
     // handles all gating (per-guild throttle, bot-self filter, online-
     // officer pick).
     if (!initialized_ || !sender || guild_id == 0 || msg.empty()) return;
+    if (!sender->GetSession() || !sender->GetSession()->IsBot())
+        BotBridge::NoteRecentChat("guild:" + std::to_string(guild_id), sender->GetName(), msg);
     BotChatReactor::ReactGuild(sender, guild_id, msg);
 }
 
@@ -4327,6 +4329,10 @@ void Module::OnSayChat(Player* sender, std::string const& msg)
     // nearby bot to answer (range-gated by CONFIG_LISTEN_RANGE_SAY, per-bot
     // + per-area cooldown). All gating lives in the reactor.
     if (!initialized_ || !sender || msg.empty()) return;
+    if (!sender->GetSession() || !sender->GetSession()->IsBot())
+        BotBridge::NoteRecentChat(
+            "say:" + std::to_string(sender->GetMapId()) + ":" + std::to_string(sender->GetAreaId() ? sender->GetAreaId() : sender->GetZoneId()),
+            sender->GetName(), msg);
     BotChatReactor::ReactSay(sender, msg);
 }
 

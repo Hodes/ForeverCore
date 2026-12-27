@@ -1386,13 +1386,18 @@ void Suggest(BotAI& ai, BotSnapshotView const& s, BotIntentEmitter& em, uint32 n
             };
             std::size_t const n = std::size(kSeeds) + (quest_title.empty() ? 0 : 2);
             std::size_t const pick = urand(0, uint32(n - 1));
-            if (pick < std::size(kSeeds))
+            if (BotBridge::TalkOn())
+            {
+                detail = "spontaneous comment grounded in your active goals, current quests, recent activities, or the recent channel conversation; " + me;
+            }
+            else if (pick < std::size(kSeeds))
                 detail = kSeeds[pick];
             else if (pick == std::size(kSeeds))
                 detail = "ask for help with your quest " + quest_title + ", or if anyone is on it too";
             else
                 detail = "complain about the drop rate on your quest " + quest_title;
-            detail += "; " + me + ". Not about grinding spots";
+            if (!BotBridge::TalkOn())
+                detail += "; " + me + ". Not about grinding spots";
         }
         // Ground the post in what the bot actually sees: the mob names around it. Without this the
         // model joked about creatures its zone does not have (the same failure VanillaLevelPlaces

@@ -99,6 +99,9 @@ public:
     // Any thread (BotSnapshotBuilder on arrival <50y): notifies the external bridge that a manual_travel goal finished.
     static void NotifyTravelArrived(BotId bot, uint32 map_id, float x, float y);
 
+    // Any thread: record a chat line into the lightweight recent-context ring buffer for that channel scope.
+    static void NoteRecentChat(std::string const& scope_key, std::string const& who, std::string const& text);
+
     // World thread, from Module::OnWorldUpdate: writes queued events, reads new reply lines, status every 10 s.
     static void Update(uint32 now_ms);
 

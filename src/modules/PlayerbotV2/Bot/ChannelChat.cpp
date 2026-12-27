@@ -1,7 +1,9 @@
 #include "ChannelChat.h"
 
 #include "BotAI.h"
+#include "BotBridge.h"
 #include "BotChatReactor.h"
+#include "BotChatSelector.h"
 #include "BotIntent.h"
 #include "BotPersonality.h"
 #include "BotRegistry.h"
@@ -50,9 +52,18 @@ constexpr uint32 kLfgCallGapMs = 20000;        // bots' own LFG calls: one per f
 std::mutex g_mtx;
 std::unordered_map<uint64, uint32> g_sender_ms;
 std::unordered_map<uint64, uint32> g_channel_ms;
+std::unordered_map<uint64, uint32> g_mention_bot_ms;
+std::unordered_map<uint64, ChatSelector::ChannelState> g_channel_states;
 std::array<uint32, 2> g_lfg_call_ms{};
 CT::RecentLines g_recent_calls;
 AnswerHook g_hook = nullptr;
+
+std::string AreaLocaleText(uint32 area_id, LocaleConstant loc)
+{
+    if (AreaTableEntry const* ae = sAreaTableStore.LookupEntry(area_id))
+        return ae->AreaName[loc];
+    return {};
+}
 
 bool Elapsed(uint32 now, uint32 then, uint32 gap) { return then == 0 || now - then >= gap; }
 
@@ -66,6 +77,18 @@ void Prune(Map& m, uint32 now, uint32 keep)
 }
 
 enum class Reach : uint8 { None, Zone, City, Faction };
+
+std::string ScopeKeyForChannel(Player const* sender, Channel const* ch, Reach reach)
+{
+    std::string const team = std::to_string(uint32(sender->GetTeam()));
+    if (reach == Reach::Zone)
+        return "ch:" + team + ":1:" + std::to_string(sender->GetZoneId());
+    if (reach == Reach::City)
+        return "ch:" + team + ":2:0";
+    if (reach == Reach::Faction)
+        return "ch:" + team + ":lfg:0";
+    return "ch:" + team + ":" + std::to_string(ch->GetChannelId()) + ":0";
+}
 
 Reach ReachOf(Channel const* ch, uint32 lfg_id)
 {
@@ -293,11 +316,120 @@ void OnPlayerLine(Player* sender, Channel* ch, std::string const& msg)
     Reach const reach = ReachOf(ch, LfgChannelId());
     if (reach == Reach::None)
         return;
+
+    // Always record human lines in the shared recent-chat buffer before cooldown/hook checks.
+    BotBridge::NoteRecentChat(ScopeKeyForChannel(sender, ch, reach), sender->GetName(), msg);
+
+    uint32 const now = GameTime::GetGameTimeMS();
+    AnswerHook hook;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        hook = g_hook;
+    }
+
+    auto const& bcfg = Services::Config().bridge();
+    if (hook != nullptr && bcfg.channel_replies)
+    {
+        std::vector<Cand> const readers = Readers(sender, reach);
+        if (readers.empty())
+            return;
+
+        uint64 const slot = (uint64(sender->GetTeam()) << 48) | (uint64(ch->GetChannelId()) << 32) | (reach == Reach::Zone ? sender->GetZoneId() : 0u);
+        uint32 const continue_window_ms = bcfg.channel_continue_window_sec * 1000u;
+
+        std::vector<ChatSelector::Candidate> cands;
+        cands.reserve(readers.size());
+        std::unordered_map<BotId, Cand const*> cand_map;
+        for (Cand const& c : readers)
+        {
+            ChatSelector::Candidate sc;
+            sc.id = c.id;
+            sc.name = c.bot->GetName();
+            sc.area_id = c.bot->GetAreaId();
+            sc.zone_id = c.bot->GetZoneId();
+            sc.area_ptbr = AreaLocaleText(sc.area_id, LOCALE_ptBR);
+            sc.area_enus = AreaLocaleText(sc.area_id, LOCALE_enUS);
+            sc.zone_ptbr = AreaLocaleText(sc.zone_id, LOCALE_ptBR);
+            sc.zone_enus = AreaLocaleText(sc.zone_id, LOCALE_enUS);
+            sc.dist_yd = (c.bot->GetMap() == sender->GetMap()) ? c.bot->GetDistance(sender) : -1.0f;
+            sc.level = uint8(c.bot->GetLevel());
+            sc.verbosity = uint8(c.ai->personality().verbosity);
+            cand_map.emplace(c.id, &c);
+            cands.push_back(std::move(sc));
+        }
+
+        ChatSelector::Context sctx;
+        sctx.raw_msg = msg;
+        sctx.sender_area_id = sender->GetAreaId();
+        sctx.sender_zone_id = sender->GetZoneId();
+        sctx.sender_level = uint8(sender->GetLevel());
+        sctx.continue_window_ms = continue_window_ms;
+
+        ChatSelector::ChannelState state_copy;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            state_copy = g_channel_states[slot];
+        }
+
+        ChatSelector::PickResult const pick = ChatSelector::Pick(cands, sctx, state_copy, now);
+        if (!pick.chosen)
+            return;
+
+        auto chosen_it = cand_map.find(pick.chosen);
+        if (chosen_it == cand_map.end())
+            return;
+        Cand const* chosen = chosen_it->second;
+
+        // Enforce configurable cooldowns: direct mentions use short per-bot cooldown; ambient replies use sender + channel cooldowns.
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            uint64 const sender_key = sender->GetGUID().GetCounter();
+            if (pick.direct_mention)
+            {
+                auto mit = g_mention_bot_ms.find(uint64(pick.chosen));
+                if (mit != g_mention_bot_ms.end() && !Elapsed(now, mit->second, bcfg.channel_mention_cooldown_ms))
+                    return;
+            }
+            else
+            {
+                auto sit = g_sender_ms.find(sender_key);
+                if (sit != g_sender_ms.end() && !Elapsed(now, sit->second, bcfg.channel_sender_cooldown_ms))
+                    return;
+                auto cit = g_channel_ms.find(slot);
+                if (cit != g_channel_ms.end() && !Elapsed(now, cit->second, bcfg.channel_cooldown_ms))
+                    return;
+            }
+        }
+
+        if (hook(chosen->bot, sender, ch->GetChannelId(), msg))
+        {
+            uint32 const stamp = now ? now : 1u;
+            std::lock_guard<std::mutex> lk(g_mtx);
+            if (pick.direct_mention)
+            {
+                Prune(g_mention_bot_ms, now, bcfg.channel_mention_cooldown_ms * 4);
+                g_mention_bot_ms[uint64(pick.chosen)] = stamp;
+            }
+            else
+            {
+                Prune(g_sender_ms, now, bcfg.channel_sender_cooldown_ms * 4);
+                g_sender_ms[sender->GetGUID().GetCounter()] = stamp;
+                Prune(g_channel_ms, now, bcfg.channel_cooldown_ms * 4);
+                g_channel_ms[slot] = stamp;
+            }
+            if (g_channel_states.size() > 256)
+                g_channel_states.clear();
+            ChatSelector::RecordReply(g_channel_states[slot], pick.chosen, now, continue_window_ms);
+            TC_LOG_INFO("playerbot.v2", "[channel/selector] {} selected for {} in ch {} (score={}, direct={}, reason={})",
+                        chosen->bot->GetName(), sender->GetName(), ch->GetChannelId(), pick.score, pick.direct_mention ? 1 : 0, pick.reason);
+        }
+        return;
+    }
+
     CT::Ask const a = CT::Parse(msg);
     if (a.kind == CT::Kind::None)
         return;
 
-    uint32 const now = GameTime::GetGameTimeMS();
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         uint64 const key = sender->GetGUID().GetCounter();

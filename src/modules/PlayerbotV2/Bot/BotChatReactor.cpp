@@ -5,6 +5,7 @@
 #include "BotChatReactor.h"
 #include "BotBridge.h"
 #include "BotChatModel.h"
+#include "BotChatSelector.h"
 #include "BotConversation.h"
 #include "TownLife.h"
 #include "../Api/BotLanguage.h"
@@ -1233,14 +1234,18 @@ void BotChatReactor::ReactGuild(Player* sender, uint64 guild_id, std::string con
     if (norm.size() < 2) return;
 
     // When the external Bot Bridge answers chat, pick the best online bot
-    // (addressed by name first, then highest guild rank) without requiring
-    // English keyword matches, so Portuguese/natural guild questions work.
+    // via the shared ChatSelector (name/place similarity, continuity, anti-monopoly)
+    // without requiring English keyword matches, so Portuguese/natural guild questions work.
     if (BotBridge::ChatOn() && Services::Config().bridge().guild_chat)
     {
+        static std::mutex s_guild_sel_mtx;
+        static std::unordered_map<uint64, V2::ChatSelector::ChannelState> s_guild_states;
+        auto const& bcfg = Services::Config().bridge();
+        uint32 const continue_window_ms = bcfg.channel_continue_window_sec * 1000u;
+
         BotRegistry& bridge_reg = Services::Registry();
-        Player* best_bot = nullptr;
-        uint8   best_rank = 255;
-        bool    best_addr = false;
+        std::vector<V2::ChatSelector::Candidate> cands;
+        std::unordered_map<BotId, Player*> bot_map;
         for (auto const& [mguid, member] : g->GetMembers())
         {
             if (!member.IsOnline() || mguid == sender->GetGUID()) continue;
@@ -1250,21 +1255,58 @@ void BotChatReactor::ReactGuild(Player* sender, uint64 guild_id, std::string con
             if (!bridge_reg.has(mid)) continue;
             BotAI* ai = bridge_reg.ai(mid);
             if (!ai || ai->personality().verbosity == Verbosity::Silent) continue;
-            std::string const first = FirstNameLower(mp->GetName());
-            bool const addr = !first.empty() && first.size() >= 3 && ContainsWord(norm, first.c_str());
-            uint8 const rank = static_cast<uint8>(member.GetRankId());
-            if (!best_bot || (addr && !best_addr) || (addr == best_addr && rank < best_rank))
+            V2::ChatSelector::Candidate sc;
+            sc.id = mid;
+            sc.name = mp->GetName();
+            sc.area_id = mp->GetAreaId();
+            sc.zone_id = mp->GetZoneId();
+            if (auto const* ae = sAreaTableStore.LookupEntry(sc.area_id))
             {
-                best_bot = mp;
-                best_rank = rank;
-                best_addr = addr;
+                sc.area_ptbr = ae->AreaName[LOCALE_ptBR];
+                sc.area_enus = ae->AreaName[LOCALE_enUS];
             }
+            if (auto const* ze = sAreaTableStore.LookupEntry(sc.zone_id))
+            {
+                sc.zone_ptbr = ze->AreaName[LOCALE_ptBR];
+                sc.zone_enus = ze->AreaName[LOCALE_enUS];
+            }
+            sc.dist_yd = (mp->GetMap() == sender->GetMap()) ? mp->GetDistance(sender) : -1.0f;
+            sc.level = uint8(mp->GetLevel());
+            sc.verbosity = uint8(ai->personality().verbosity);
+            sc.guild_rank = static_cast<uint8>(member.GetRankId());
+            bot_map.emplace(mid, mp);
+            cands.push_back(std::move(sc));
         }
+
+        V2::ChatSelector::Context sctx;
+        sctx.raw_msg = msg;
+        sctx.sender_area_id = sender->GetAreaId();
+        sctx.sender_zone_id = sender->GetZoneId();
+        sctx.sender_level = uint8(sender->GetLevel());
+        sctx.continue_window_ms = continue_window_ms;
+
+        V2::ChatSelector::ChannelState state_copy;
+        {
+            std::lock_guard<std::mutex> lk(s_guild_sel_mtx);
+            state_copy = s_guild_states[guild_id];
+        }
+        V2::ChatSelector::PickResult const pick = V2::ChatSelector::Pick(cands, sctx, state_copy, now_ms);
+        Player* best_bot = pick.chosen ? bot_map[pick.chosen] : nullptr;
         if (best_bot && BotBridge::ReportChat(best_bot, sender, "guild", msg, std::string()))
         {
-            std::lock_guard<std::mutex> lk(s_guild_react_mtx);
-            PruneStale(s_last_guild_react_ms, now_ms, 2u * kPerGuildReactCooldownMs, kReactMapPruneThreshold);
-            s_last_guild_react_ms[guild_id] = now_ms;
+            {
+                std::lock_guard<std::mutex> lk(s_guild_react_mtx);
+                PruneStale(s_last_guild_react_ms, now_ms, 2u * kPerGuildReactCooldownMs, kReactMapPruneThreshold);
+                s_last_guild_react_ms[guild_id] = now_ms;
+            }
+            {
+                std::lock_guard<std::mutex> lk(s_guild_sel_mtx);
+                if (s_guild_states.size() > 256)
+                    s_guild_states.clear();
+                V2::ChatSelector::RecordReply(s_guild_states[guild_id], pick.chosen, now_ms, continue_window_ms);
+            }
+            TC_LOG_INFO("playerbot.v2", "[guild/selector] {} selected for {} (score={}, direct={}, reason={})",
+                        best_bot->GetName(), sender->GetName(), pick.score, pick.direct_mention ? 1 : 0, pick.reason);
             return;
         }
     }

@@ -465,6 +465,10 @@ public:
         float       talk_player_range  = 35.0f;  // yards: real player distance required for world bot /say talk events
         bool        guild_chat         = true;   // route human guild chat lines to the bridge while a program answers
         bool        channel_replies    = true;   // route unanswered human General/Trade/LFG lines to the bridge
+        uint32      channel_sender_cooldown_ms  = 20000;
+        uint32      channel_cooldown_ms         = 25000;
+        uint32      channel_mention_cooldown_ms = 5000;
+        uint32      channel_continue_window_sec = 90;
         bool        delegate_refusal   = true;   // suppress C++ English refusal line and let the bridge explain action_result ok=0
         bool        open_world_free_party = true; // bots in a human's party default to FreeOpenWorld outside instances
         // Playerbot.Bridge.Actions.*: a reply may also carry one action from a fixed list ("do"). Off by default.
