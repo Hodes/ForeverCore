@@ -868,8 +868,8 @@ void BotChatReactor::ReactPartyModel(Player* sender, Group* group, std::string c
     if (s_party_talk.size() > 4096)
         s_party_talk.clear();
 
-    // ADR-013 A3: multi-bot party routing for natural PT-BR collective commands in open world
-    if (!raid_chat && heard.size() > 1 && BotBridge::ChatOn() &&
+    // ADR-013 A3/C1: party routing hook for natural PT-BR collective & single-target messages in open world
+    if (!raid_chat && !heard.empty() && BotBridge::ChatOn() &&
         !(sender->GetMap() && sender->GetMap()->Instanceable()) &&
         AnimaHooks::HasPartyRouteHook())
     {
@@ -885,8 +885,28 @@ void BotChatReactor::ReactPartyModel(Player* sender, Group* group, std::string c
 
         auto const verdict = AnimaHooks::QueryPartyRoute(rq);
         if (verdict.kind == AnimaHooks::DecisionKind::Policy &&
-            verdict.action_mode == "independent_soul_decision" &&
-            verdict.target_bots.size() > 1)
+            verdict.action_mode == "single_target" &&
+            !verdict.target_bots.empty())
+        {
+            std::string const& want = verdict.target_bots.front();
+            for (auto const& [member, _ai] : heard)
+            {
+                if (member->GetName() == want || StringEqualI(member->GetName(), want))
+                {
+                    if (BotBridge::ReportChat(member, sender, "party", msg, {}) != 0)
+                    {
+                        s_party_talk[talk_key(member)] = now_ms;
+                        TC_LOG_INFO("playerbot.v2", "[HodesAnima][Python] party single_target={} sender={} text=\"{}\"",
+                            member->GetName(), sender->GetName(), msg);
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+        else if (verdict.kind == AnimaHooks::DecisionKind::Policy &&
+                 verdict.action_mode == "independent_soul_decision" &&
+                 verdict.target_bots.size() > 1)
         {
             std::string peers;
             for (auto const& n : verdict.target_bots)

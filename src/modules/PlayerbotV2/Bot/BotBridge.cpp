@@ -549,7 +549,20 @@ void Write(Event& e)
 {
     e.id = g_next_id++;
     e.time = IsoTime(UtcNow());
-    Push(BuildEventLine(e));
+    std::string line = BuildEventLine(e);
+    std::string category = e.type;
+    if (e.type == "chat_in")
+    {
+        for (auto const& kv : e.fields)
+            if (kv.first == "channel" && !kv.second.empty())
+            {
+                category = kv.second;
+                break;
+            }
+    }
+    if (Playerbot::AnimaHooks::RouteBridgeEvent(e.id, e.type, category, line))
+        return;
+    Push(std::move(line));
 }
 
 // The newest crash report in `folder` (by modification time), empty when there is none.
@@ -645,8 +658,12 @@ void Start(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
             return false;
         return BotBridge::ReportChat(bot, sender, ch, msg, std::string()) != 0;
     });
-    TC_LOG_INFO("server.loading", "[PlayerbotV2] Bot bridge on: events and replies in {}{}.", g_dir.string(),
-                unclean ? " (the last run did not stop cleanly)" : "");
+    if (Playerbot::AnimaHooks::IsBridgeTransportAlive())
+        TC_LOG_INFO("server.loading", "[PlayerbotV2] Bot bridge on (transport: HodesAnima gRPC active; fallback folder {}).",
+                    g_dir.string());
+    else
+        TC_LOG_INFO("server.loading", "[PlayerbotV2] Bot bridge on: events and replies in {}{}.", g_dir.string(),
+                    unclean ? " (the last run did not stop cleanly)" : "");
 }
 
 void Stop(char const* why)
@@ -742,6 +759,17 @@ void ReadFrom(fs::path const& path, uintmax_t size, uint32 now_ms)
 
 void ReadReplies(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
 {
+    // Drain replies delivered over gRPC first (works even when replies.jsonl does not exist).
+    std::vector<std::string> grpc_lines;
+    Playerbot::AnimaHooks::DrainBridgeReplies(grpc_lines);
+    for (std::string& l : grpc_lines)
+    {
+        if (g_reply_lines.size() >= kMaxQueuedReplies)
+            g_reply_lines.pop_front();
+        g_reply_lines.emplace_back(std::move(l), now_ms);
+    }
+    bool const grpc_alive = Playerbot::AnimaHooks::IsBridgeTransportAlive();
+
     std::error_code ec;
     fs::path const path = g_dir / kRepliesFile;
     auto const now_ft = fs::file_time_type::clock::now();
@@ -749,7 +777,7 @@ void ReadReplies(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
     if (!fs::exists(path, ec))
     {
         // Moved aside by the clean-up below and not written again yet: the program still counts as running until the timeout.
-        g_client_alive = alive();
+        g_client_alive = alive() || grpc_alive;
         g_offset = 0;
         g_carry.clear();
         return;
@@ -760,7 +788,7 @@ void ReadReplies(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
         g_replies_mtime = mtime;
         g_replies_seen = true;
     }
-    g_client_alive = alive();
+    g_client_alive = alive() || grpc_alive;
     uintmax_t const size = fs::file_size(path, ec);
     if (ec)
         return;

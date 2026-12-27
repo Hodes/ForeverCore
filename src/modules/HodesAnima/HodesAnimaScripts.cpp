@@ -8,6 +8,7 @@
 #include "Log.h"
 #include "RBAC.h"
 #include "ScriptMgr.h"
+#include "StringFormat.h"
 
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
 #include "PlayerbotAnimaHooks.h"
@@ -59,6 +60,9 @@ public:
         Playerbot::AnimaHooks::RegisterPartyRouteHook(&HodesAnima::Runtime::DecidePartyRoute);
         Playerbot::AnimaHooks::RegisterCombatRuleHook(&HodesAnima::Runtime::DecideCombatRule);
         Playerbot::AnimaHooks::RegisterSessionLifecycleHook(&OnSessionLifecycleDispatch);
+        Playerbot::AnimaHooks::RegisterBridgeEventRouteHook(&HodesAnima::Transport::RouteBridgeEvent);
+        Playerbot::AnimaHooks::RegisterBridgeReplyDrainHook(&HodesAnima::Transport::DrainBridgeReplies);
+        Playerbot::AnimaHooks::RegisterBridgeTransportAliveHook(&HodesAnima::Transport::IsBridgeTransportAlive);
 #endif
         HodesAnima::Runtime::Start();
         HodesAnima::Transport::Start();
@@ -78,6 +82,9 @@ public:
         Playerbot::AnimaHooks::RegisterPartyRouteHook(nullptr);
         Playerbot::AnimaHooks::RegisterCombatRuleHook(nullptr);
         Playerbot::AnimaHooks::RegisterSessionLifecycleHook(nullptr);
+        Playerbot::AnimaHooks::RegisterBridgeEventRouteHook(nullptr);
+        Playerbot::AnimaHooks::RegisterBridgeReplyDrainHook(nullptr);
+        Playerbot::AnimaHooks::RegisterBridgeTransportAliveHook(nullptr);
 #endif
         HodesAnima::Transport::Shutdown();
         HodesAnima::State::SoulCache::ClearAll();
@@ -126,7 +133,7 @@ public:
     static bool HandleStatus(ChatHandler* handler)
     {
         auto const st = HodesAnima::Runtime::GetStats();
-        handler->PSendSysMessage(
+        handler->SendSysMessage(Trinity::StringFormat(
             "[HodesAnima] python_built={} enabled={} running={} mode={} gen={} scripts={} handlers={} evals={} dropped={} errors={} reloads={} reload_fails={} probe={} sessions={}/{}",
             st.compiled_with_python ? 1 : 0,
             st.enabled ? 1 : 0,
@@ -142,8 +149,8 @@ public:
             st.reload_failures,
             st.startup_probe_ok ? "ok" : "fail",
             st.sessions_opened,
-            st.sessions_closed);
-        handler->PSendSysMessage(
+            st.sessions_closed));
+        handler->SendSysMessage(Trinity::StringFormat(
             "[HodesAnima] cache(hit/miss/exp)={}/{}/{} actions(veto/skip/intent/policy)={}/{}/{}/{} timeouts={} lat_us(p50/p95/p99)={}/{}/{}",
             st.hits,
             st.misses,
@@ -155,17 +162,18 @@ public:
             st.sync_timeouts,
             st.p50_us,
             st.p95_us,
-            st.p99_us);
+            st.p99_us));
         if (!st.last_error.empty())
-            handler->PSendSysMessage("[HodesAnima] last_error: {}", st.last_error);
+            handler->SendSysMessage(Trinity::StringFormat("[HodesAnima] last_error: {}", st.last_error));
 
         auto const gst = HodesAnima::Transport::GetStats();
-        handler->PSendSysMessage(
-            "[HodesAnima][gRPC] built={} enabled={} connected={} observe={} target={} proto=v{}.{} service={} sent/recv/ack/hb={}/{}/{}/{} reconnects={} dropped={} errors={}",
+        handler->SendSysMessage(Trinity::StringFormat(
+            "[HodesAnima][gRPC] built={} enabled={} connected={} mode={} srv_obs={} target={} proto=v{}.{} service={} sent/recv/ack/hb={}/{}/{}/{} ev(routed/shadow)={}/{} replies={} reconnects={} dropped={} errors={}",
             gst.compiled_with_grpc ? 1 : 0,
             gst.enabled ? 1 : 0,
             gst.connected ? 1 : 0,
-            gst.observe_only ? 1 : 0,
+            gst.transport_mode,
+            gst.server_observe_only ? 1 : 0,
             gst.target,
             gst.protocol_major,
             gst.protocol_minor,
@@ -174,14 +182,17 @@ public:
             gst.envelopes_received,
             gst.acks_received,
             gst.heartbeats_ok,
+            gst.bridge_events_routed,
+            gst.bridge_events_shadow,
+            gst.bridge_replies_received,
             gst.reconnects,
             gst.dropped_overflow,
-            gst.errors);
+            gst.errors));
         if (!gst.last_error.empty())
-            handler->PSendSysMessage("[HodesAnima][gRPC] last_error: {}", gst.last_error);
+            handler->SendSysMessage(Trinity::StringFormat("[HodesAnima][gRPC] last_error: {}", gst.last_error));
 
         auto const sst = HodesAnima::State::SoulCache::GetStats();
-        handler->PSendSysMessage(
+        handler->SendSysMessage(Trinity::StringFormat(
             "[HodesAnima][SoulCache] entries={} sessions={} hits={} misses={} exp={} upserts={} stale_rej={} inv={}",
             sst.entries,
             sst.active_sessions,
@@ -190,7 +201,7 @@ public:
             sst.expired,
             sst.upserts,
             sst.stale_rejected,
-            sst.invalidations);
+            sst.invalidations));
         return true;
     }
 
@@ -198,7 +209,7 @@ public:
     {
         std::string summary;
         bool const ok = HodesAnima::Transport::SendProbeSnapshot(1u, "ProbeBot", summary);
-        handler->PSendSysMessage("[HodesAnima] {}", summary);
+        handler->SendSysMessage(Trinity::StringFormat("[HodesAnima] {}", summary));
         return ok;
     }
 
@@ -206,7 +217,7 @@ public:
     {
         std::string summary;
         bool const ok = HodesAnima::Runtime::RequestReload(summary);
-        handler->PSendSysMessage("[HodesAnima] {}", summary);
+        handler->SendSysMessage(Trinity::StringFormat("[HodesAnima] {}", summary));
         return ok;
     }
 
@@ -214,7 +225,7 @@ public:
     {
         std::string summary;
         bool const ok = HodesAnima::Runtime::RunFixtureProbe(summary);
-        handler->PSendSysMessage("[HodesAnima] {}", summary);
+        handler->SendSysMessage(Trinity::StringFormat("[HodesAnima] {}", summary));
         return ok;
     }
 
@@ -222,7 +233,7 @@ public:
     {
         std::string summary;
         bool const ok = HodesAnima::Runtime::RunSelfTest(summary);
-        handler->PSendSysMessage("[HodesAnima] {}", summary);
+        handler->SendSysMessage(Trinity::StringFormat("[HodesAnima] {}", summary));
         return ok;
     }
 };

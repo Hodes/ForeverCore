@@ -26,6 +26,7 @@ typedef struct HodesGrpcStatsC
 {
     int32_t connected;
     int32_t observe_only;
+    int32_t server_observe_only;
     uint32_t protocol_major;
     uint32_t protocol_minor;
     uint64_t reconnects;
@@ -83,6 +84,7 @@ typedef struct HodesSoulSnapshotC
 typedef void (*HodesGrpcLogFn)(int32_t level, char const* msg);
 typedef void (*HodesGrpcSnapshotFn)(HodesSoulSnapshotC const* snap);
 typedef void (*HodesGrpcConnectedFn)();
+typedef void (*HodesGrpcReplyFn)(uint64_t reply_to, char const* payload_json);
 
 #ifdef __cplusplus
 }

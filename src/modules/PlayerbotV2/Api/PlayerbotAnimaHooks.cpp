@@ -10,6 +10,9 @@ std::atomic<SocialDecisionFn> g_socialDecisionHook{ nullptr };
 std::atomic<PartyRouteFn> g_partyRouteHook{ nullptr };
 std::atomic<CombatRuleFn> g_combatRuleHook{ nullptr };
 std::atomic<SessionLifecycleFn> g_sessionLifecycleHook{ nullptr };
+std::atomic<BridgeEventRouteFn> g_bridgeEventRouteHook{ nullptr };
+std::atomic<BridgeReplyDrainFn> g_bridgeReplyDrainHook{ nullptr };
+std::atomic<BridgeTransportAliveFn> g_bridgeTransportAliveHook{ nullptr };
 }
 
 void RegisterSocialObserveHook(SocialObserveFn fn)
@@ -93,6 +96,41 @@ void NotifySessionLifecycle(uint64 bot_guid, uint32 account_id, bool is_pool_acc
 {
     if (SessionLifecycleFn fn = g_sessionLifecycleHook.load(std::memory_order_acquire))
         fn(bot_guid, account_id, is_pool_account, bot_name, opened);
+}
+
+void RegisterBridgeEventRouteHook(BridgeEventRouteFn fn)
+{
+    g_bridgeEventRouteHook.store(fn, std::memory_order_release);
+}
+
+bool RouteBridgeEvent(uint64 event_id, std::string const& event_type, std::string const& category, std::string const& payload_json)
+{
+    if (BridgeEventRouteFn fn = g_bridgeEventRouteHook.load(std::memory_order_acquire))
+        return fn(event_id, event_type, category, payload_json);
+    return false;
+}
+
+void RegisterBridgeReplyDrainHook(BridgeReplyDrainFn fn)
+{
+    g_bridgeReplyDrainHook.store(fn, std::memory_order_release);
+}
+
+void DrainBridgeReplies(std::vector<std::string>& out_lines)
+{
+    if (BridgeReplyDrainFn fn = g_bridgeReplyDrainHook.load(std::memory_order_acquire))
+        fn(out_lines);
+}
+
+void RegisterBridgeTransportAliveHook(BridgeTransportAliveFn fn)
+{
+    g_bridgeTransportAliveHook.store(fn, std::memory_order_release);
+}
+
+bool IsBridgeTransportAlive()
+{
+    if (BridgeTransportAliveFn fn = g_bridgeTransportAliveHook.load(std::memory_order_acquire))
+        return fn();
+    return false;
 }
 
 } // namespace Playerbot::AnimaHooks

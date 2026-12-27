@@ -21,7 +21,7 @@
 namespace {
 
 constexpr uint32_t kProtocolMajor = 1u;
-constexpr uint32_t kProtocolMinor = 0u;
+constexpr uint32_t kProtocolMinor = 1u;
 
 struct PluginConfig
 {
@@ -41,8 +41,10 @@ PluginConfig g_cfg;
 HodesGrpcLogFn g_log_fn = nullptr;
 HodesGrpcSnapshotFn g_snap_fn = nullptr;
 HodesGrpcConnectedFn g_connected_fn = nullptr;
+HodesGrpcReplyFn g_reply_fn = nullptr;
 
 std::atomic<bool> g_connected{ false };
+std::atomic<bool> g_server_observe_only{ true };
 std::atomic<bool> g_started{ false };
 std::atomic<bool> g_stop{ false };
 std::atomic<uint64_t> g_reconnects{ 0 };
@@ -206,6 +208,7 @@ void RunWorker()
                             g_service_instance_id = reply.welcome().service_instance_id();
                             g_last_error.clear();
                         }
+                        g_server_observe_only.store(reply.welcome().observe_only(), std::memory_order_release);
                         g_connected.store(true, std::memory_order_release);
                         backoff_ms = cfg.reconnect_min_ms;
                         std::ostringstream oss;
@@ -292,6 +295,8 @@ void RunWorker()
                             }
                             g_snap_fn(&c_snap);
                         }
+                        else if (env.has_bridge_reply() && g_reply_fn)
+                            g_reply_fn(env.bridge_reply().reply_to(), env.bridge_reply().payload_json().c_str());
                         else if (env.has_error())
                         {
                             g_errors.fetch_add(1, std::memory_order_relaxed);
@@ -392,13 +397,15 @@ void RunWorker()
 } // namespace
 
 HODES_API void hodes_grpc_start(HodesGrpcConfigC const* cfg, HodesGrpcLogFn log_fn,
-                                HodesGrpcSnapshotFn snap_fn, HodesGrpcConnectedFn connected_fn)
+                                HodesGrpcSnapshotFn snap_fn, HodesGrpcConnectedFn connected_fn,
+                                HodesGrpcReplyFn reply_fn)
 {
     try
     {
         g_log_fn = log_fn;
         g_snap_fn = snap_fn;
         g_connected_fn = connected_fn;
+        g_reply_fn = reply_fn;
         {
             std::lock_guard<std::mutex> lk(g_cfg_mtx);
             g_cfg = FromC(cfg);
@@ -455,6 +462,7 @@ HODES_API void hodes_grpc_get_stats(HodesGrpcStatsC* out)
     try
     {
         out->connected = g_connected.load(std::memory_order_acquire) ? 1 : 0;
+        out->server_observe_only = g_server_observe_only.load(std::memory_order_acquire) ? 1 : 0;
         {
             std::lock_guard<std::mutex> lk(g_cfg_mtx);
             out->observe_only = g_cfg.observe_only ? 1 : 0;
@@ -584,6 +592,60 @@ HODES_API int32_t hodes_grpc_probe_snapshot(HodesGrpcConfigC const* c_cfg, uint6
     catch (...)
     {
         CopyStr(out_buf, out_buf_size, "gRPC probe EXCEPTION: unknown");
+        return 0;
+    }
+}
+
+HODES_API int32_t hodes_grpc_send_bridge_event(uint64_t event_id, char const* event_type,
+                                               char const* category, char const* payload_json,
+                                               int32_t shadow)
+{
+    try
+    {
+        if (!g_started.load(std::memory_order_acquire) || g_stop.load(std::memory_order_acquire) ||
+            !g_connected.load(std::memory_order_acquire))
+            return 0;
+
+        PluginConfig cfg;
+        {
+            std::lock_guard<std::mutex> lk(g_cfg_mtx);
+            cfg.server_adapter = g_cfg.server_adapter;
+            cfg.realm_id = g_cfg.realm_id;
+            cfg.max_queue = g_cfg.max_queue;
+        }
+
+        hodes::anima::v1::WorldEnvelope env;
+        auto* hdr = env.mutable_header();
+        hdr->set_protocol_major(kProtocolMajor);
+        hdr->set_protocol_minor(kProtocolMinor);
+        hdr->set_instance_id(MakeInstanceId());
+        hdr->set_message_id(MakeInstanceId() + "-ev-" + std::to_string(event_id) + "-" + std::to_string(g_seq.fetch_add(1, std::memory_order_relaxed) + 1));
+        hdr->set_sent_at_unix_ms(NowUnixMs());
+        hdr->mutable_identity()->set_server_adapter(cfg.server_adapter);
+        hdr->mutable_identity()->set_realm_id(cfg.realm_id);
+
+        auto* be = env.mutable_bridge_event();
+        be->set_event_id(event_id);
+        be->set_event_type(event_type ? event_type : "");
+        be->set_category(category ? category : "");
+        be->set_payload_json(payload_json ? payload_json : "{}");
+        be->set_shadow(shadow != 0);
+
+        {
+            std::lock_guard<std::mutex> lk(g_queue_mtx);
+            if (g_outbox.size() >= cfg.max_queue)
+            {
+                g_dropped.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+            g_outbox.push_back(std::move(env));
+        }
+        g_queue_cv.notify_one();
+        return 1;
+    }
+    catch (...)
+    {
+        g_errors.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
 }

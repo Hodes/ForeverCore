@@ -98,6 +98,9 @@ using SocialDecisionFn = DecisionVerdict(*)(SocialObserveEvent const& ev);
 using PartyRouteFn = PartyRouteVerdict(*)(PartyRouteQuery const& q);
 using CombatRuleFn = DecisionVerdict(*)(CombatRuleQuery const& q);
 using SessionLifecycleFn = void(*)(uint64 bot_guid, uint32 account_id, bool is_pool_account, char const* bot_name, bool opened);
+using BridgeEventRouteFn = bool(*)(uint64 event_id, std::string const& event_type, std::string const& category, std::string const& payload_json);
+using BridgeReplyDrainFn = void(*)(std::vector<std::string>& out_lines);
+using BridgeTransportAliveFn = bool(*)();
 
 void RegisterSocialObserveHook(SocialObserveFn fn);
 bool HasSocialObserveHook();
@@ -118,5 +121,14 @@ DecisionVerdict QueryCombatRule(CombatRuleQuery const& q);
 void RegisterSessionLifecycleHook(SessionLifecycleFn fn);
 bool HasSessionLifecycleHook();
 void NotifySessionLifecycle(uint64 bot_guid, uint32 account_id, bool is_pool_account, char const* bot_name, bool opened);
+
+void RegisterBridgeEventRouteHook(BridgeEventRouteFn fn);
+bool RouteBridgeEvent(uint64 event_id, std::string const& event_type, std::string const& category, std::string const& payload_json);
+
+void RegisterBridgeReplyDrainHook(BridgeReplyDrainFn fn);
+void DrainBridgeReplies(std::vector<std::string>& out_lines);
+
+void RegisterBridgeTransportAliveHook(BridgeTransportAliveFn fn);
+bool IsBridgeTransportAlive();
 
 } // namespace Playerbot::AnimaHooks

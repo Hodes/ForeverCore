@@ -477,9 +477,10 @@ ResolvedAddress BotAddressResolver::Resolve(
     {
         uint8 want_cls = 0;
         ClassNameToKind(out.filter, want_cls);
-        CollectOwnedMatching(sender_account,
-            [want_cls](BotSnapshot const& s) { return s.identity.cls == want_cls; },
-            out.bots);
+        auto pred = [want_cls](BotSnapshot const& s) { return s.identity.cls == want_cls; };
+        CollectOwnedMatching(sender_account, pred, out.bots);
+        if (out.bots.empty())
+            CollectGroupMatching(sender, pred, out.bots);
         return out;
     }
 
@@ -492,13 +493,14 @@ ResolvedAddress BotAddressResolver::Resolve(
             if (out.filter == a.token)
                 for (uint32 sid : a.specs)
                     wanted.push_back(sid);
-        CollectOwnedMatching(sender_account,
-            [&wanted](BotSnapshot const& s)
-            {
-                for (uint32 sid : wanted) if (s.identity.spec == sid) return true;
-                return false;
-            },
-            out.bots);
+        auto pred = [&wanted](BotSnapshot const& s)
+        {
+            for (uint32 sid : wanted) if (s.identity.spec == sid) return true;
+            return false;
+        };
+        CollectOwnedMatching(sender_account, pred, out.bots);
+        if (out.bots.empty())
+            CollectGroupMatching(sender, pred, out.bots);
         return out;
     }
 
@@ -515,12 +517,13 @@ ResolvedAddress BotAddressResolver::Resolve(
     if (out.kind == ResolvedAddress::Kind::Name)
     {
         const std::string filter_lower = ToLower(out.filter);
-        CollectOwnedMatching(sender_account,
-            [&filter_lower](BotSnapshot const& s)
-            {
-                return ToLower(s.identity.name) == filter_lower;
-            },
-            out.bots);
+        auto pred = [&filter_lower](BotSnapshot const& s)
+        {
+            return ToLower(s.identity.name) == filter_lower;
+        };
+        CollectOwnedMatching(sender_account, pred, out.bots);
+        if (out.bots.empty())
+            CollectGroupMatching(sender, pred, out.bots);
         return out;
     }
 

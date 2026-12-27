@@ -4896,7 +4896,38 @@ void Module::OnPartyChat(Player* sender, Group* group, std::string const& msg, b
         if (auto const order = ClassifyGroupOrder(msg, Services::Config().behavior_owner_commands()))
             RouteGroupOrder(sender, group, *order);
         else if (auto const addressed = AddressedGroupOrder(msg, [group](std::string_view name) { return GroupHasBotNamed(group, name); }))
+        {
+            // Python-First (ADR-013 C1): ask social.route_party_message before falling into the English command parser.
+            if (!raid_chat && !(sender->GetMap() && sender->GetMap()->Instanceable()) &&
+                BotBridge::ChatOn() && AnimaHooks::HasPartyRouteHook())
+            {
+                std::string const addr_str = *addressed;
+                auto const colon = addr_str.find(':');
+                std::string const target_name = (colon != std::string::npos) ? addr_str.substr(0, colon) : addr_str;
+
+                AnimaHooks::PartyRouteQuery rq;
+                rq.sender_name = sender->GetName();
+                rq.text = msg;
+                rq.in_instance = false;
+                for (GroupReference const& itr : group->GetMembers())
+                {
+                    Player* m = itr.GetSource();
+                    if (m && m != sender && Services::Registry().has(m->GetGUID().GetCounter()))
+                        rq.party_bot_names.push_back(m->GetName());
+                }
+                if (!target_name.empty())
+                    rq.mentioned_bots.push_back(target_name);
+
+                auto const verdict = AnimaHooks::QueryPartyRoute(rq);
+                if (verdict.kind == AnimaHooks::DecisionKind::Policy &&
+                    (verdict.action_mode == "single_target" || verdict.action_mode == "independent_soul_decision"))
+                {
+                    BotChatReactor::ReactPartyModel(sender, group, msg, raid_chat);
+                    return;
+                }
+            }
             DispatchSquadLine(sender, group, *addressed, false);
+        }
         else
             BotChatReactor::ReactPartyModel(sender, group, msg, raid_chat);   // Playerbot.ChatModel (no-op when off)
         return;

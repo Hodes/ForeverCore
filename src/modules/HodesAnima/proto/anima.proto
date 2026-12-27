@@ -176,6 +176,19 @@ message ActionProposal {
   uint32 ttl_ms = 3;
 }
 
+message BridgeEventEnvelope {
+  uint64 event_id = 1;
+  string event_type = 2;
+  string category = 3;
+  string payload_json = 4;
+  bool shadow = 5;
+}
+
+message BridgeReplyEnvelope {
+  uint64 reply_to = 1;
+  string payload_json = 2;
+}
+
 message WorldEnvelope {
   EnvelopeHeader header = 1;
   oneof payload {
@@ -185,6 +198,7 @@ message WorldEnvelope {
     ChatReceived chat_received = 13;
     WorldFact world_fact = 14;
     ActionResult action_result = 15;
+    BridgeEventEnvelope bridge_event = 16;
     Ack ack = 20;
     Heartbeat heartbeat = 21;
     Error error = 22;
@@ -199,6 +213,7 @@ message ServiceEnvelope {
     GoalChanged goal_changed = 12;
     ChatReply chat_reply = 13;
     ActionProposal action_proposal = 14;
+    BridgeReplyEnvelope bridge_reply = 15;
     Ack ack = 20;
     Heartbeat heartbeat = 21;
     Error error = 22;
