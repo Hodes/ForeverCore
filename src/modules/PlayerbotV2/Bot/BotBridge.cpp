@@ -16,6 +16,7 @@
 #include "Quest/QuestRefusal.h"
 #include "Raid/RaidVoice.h"
 #include "../Api/BotLanguage.h"
+#include "../Api/PlayerbotAnimaHooks.h"
 #include "../Api/PlayerbotAPI.h"
 #include "../Api/BotTradeShop.h"
 #include "../Diagnostics/ScenarioHuman.h"
@@ -3418,6 +3419,45 @@ uint64 BotBridge::ReportChat(Player* bot, Player* sender, std::string const& cha
             e.raw.emplace_back("recent_chat", rj);
         if (!from_bot && (channel == "party" || channel == "raid"))
             BotBridge::NoteRecentChat(scope_key, sender->GetName(), text);
+    }
+    if (AnimaHooks::HasSocialObserveHook())
+    {
+        AnimaHooks::SocialObserveEvent obs;
+        obs.bot_guid = bot_id;
+        if (WorldSession const* sess = bot->GetSession())
+        {
+            obs.account_id = sess->GetAccountId();
+            obs.is_pool_account = obs.account_id > 0 && Services::Accounts().is_pool_account(obs.account_id);
+        }
+        obs.bot_name = bot->GetName();
+        obs.bot_class = ClassName(bot->GetClass());
+        obs.spec = uint32(bot->GetPrimarySpecialization());
+        obs.level = bot->GetLevel();
+        obs.zone = AreaName(bot->GetZoneId());
+        obs.area = AreaName(bot->GetAreaId());
+        obs.in_combat = bot->IsInCombat();
+        obs.is_afk = bot->isAFK();
+        obs.in_instance = bot->GetMap() && bot->GetMap()->Instanceable();
+        obs.in_group = bot->GetGroup() != nullptr;
+        obs.party_mode = "controlled";
+        if (BotAI* ai = Services::Registry().ai(bot_id))
+        {
+            if (obs.in_group && !obs.in_instance && !ai->dungeon_active())
+            {
+                auto const raw = ai->raw_party_mode();
+                if (raw == BotAI::PartyMode::FreeOpenWorld)
+                    obs.party_mode = "free";
+                else if (raw == BotAI::PartyMode::Orbit)
+                    obs.party_mode = "orbit";
+            }
+        }
+        obs.hook_name = "social.should_reply";
+        obs.channel = channel;
+        obs.sender_name = sender->GetName();
+        obs.text = text.size() > 500 ? text.substr(0, 500) : text;
+        obs.distance_yd = sender->GetMap() == bot->GetMap() ? bot->GetDistance(sender) : -1.0f;
+        obs.from_is_bot = from_bot;
+        AnimaHooks::NotifySocialObserve(obs);
     }
     Write(e);
     if (g_chat.size() > 2048)

@@ -23,6 +23,7 @@
 #include "Bot/World/NavmeshPrewarm.h"
 #include "Bot/World/ZonePicker.h"
 #include "PlayerbotMovement.h"
+#include "Api/PlayerbotAnimaHooks.h"
 #include "Session/AddonControl.h"
 #include "Session/BotSessionMgr.h"
 #include "Session/HumanLogin.h"
@@ -3754,6 +3755,12 @@ void Module::OnPlayerLogin(Player* p)
         : DefaultPersonality();
     Services::Registry().register_bot(id, personality, BotRng{SeedForBot(id)});
     Services::Scheduler().register_bot(id, ActivityTier::Idle);
+    if (AnimaHooks::HasSessionLifecycleHook())
+    {
+        uint32 const acct = p->GetSession() ? p->GetSession()->GetAccountId() : 0;
+        bool const is_pool = acct > 0 && Services::Accounts().is_pool_account(acct);
+        AnimaHooks::NotifySessionLifecycle(id, acct, is_pool, p->GetName().c_str(), true);
+    }
     // Re-apply persisted squad state (formation type/slot, follow
     // distance, verbose flag) so a relog comes back with the same
     // owner-tunable preferences that were active before logout.
@@ -3895,6 +3902,12 @@ void Module::OnPlayerLogout(Player* p)
         }
     }
     if (!Services::Registry().has(id)) return;     // not one of ours
+    if (AnimaHooks::HasSessionLifecycleHook())
+    {
+        uint32 const acct = p->GetSession() ? p->GetSession()->GetAccountId() : 0;
+        bool const is_pool = acct > 0 && Services::Accounts().is_pool_account(acct);
+        AnimaHooks::NotifySessionLifecycle(id, acct, is_pool, p->GetName().c_str(), false);
+    }
     // Speak queued chat (the `.bot dismiss` goodbye) while the bot is still in the world.
     BotChatter::FlushPendingChat(p);
     Services::Scheduler().unregister_bot(id);
