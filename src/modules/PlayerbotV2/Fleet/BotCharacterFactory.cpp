@@ -818,7 +818,7 @@ BotCharacterFactory::Result BotCharacterFactory::Create(
     // Acquire a slot from the dedicated bot account pool. The new char
     // is owned by that pool account, NOT the GM's. AcquireSlot returns 0
     // only if pool starvation (account creation refused) — see log.
-    const uint32 botAccountId = Services::Accounts().AcquireSlot();
+    const uint32 botAccountId = Services::Accounts().AcquireSlot(options.avoidAccounts);
     if (!botAccountId)
         return {false, "BotAccountMgr::AcquireSlot failed (pool starvation; see playerbot.v2 log)", {}, true};
 
@@ -1007,7 +1007,7 @@ BotCharacterFactory::Result BotCharacterFactory::Create(
         botAccountName, botAccountId,
         ownerSession ? ownerSession->GetAccountId() : 0);
 
-    return {true, {}, newGuid};
+    return {true, {}, newGuid, false, botAccountId};
 }
 
 uint32 BotCharacterFactory::RepairAppearances()

@@ -354,12 +354,46 @@ public:
     // A benign logical lost-update remains: if the owner re-issues /goto in the
     // same instant the bot clears on arrival, the new goal may be wiped —
     // harmless at human /goto cadence; the owner just re-issues.
+    // Open-world party autonomy mode (ignored inside instances/dungeons/raids/BGs where Controlled always wins).
+    enum class PartyMode : uint8 { Controlled = 0, Orbit = 1, FreeOpenWorld = 2 };
+    PartyMode raw_party_mode() const { return PartyMode(party_mode_.load(std::memory_order_relaxed)); }
+    void set_party_mode(PartyMode m, bool explicit_set = true)
+    {
+        party_mode_.store(uint8(m), std::memory_order_relaxed);
+        if (explicit_set)
+            party_mode_explicit_.store(true, std::memory_order_relaxed);
+    }
+    bool party_mode_explicit() const { return party_mode_explicit_.load(std::memory_order_relaxed); }
+    PartyMode effective_party_mode(BotSnapshotView const& s) const;
+    bool orbit_returning() const { return orbit_returning_; }
+    void set_orbit_returning(bool v) { orbit_returning_ = v; }
+    bool travel_wait_bypassed() const { return travel_wait_bypassed_.load(std::memory_order_relaxed); }
+    void set_travel_wait_bypassed(bool v) { travel_wait_bypassed_.store(v, std::memory_order_relaxed); }
+    uint32 friendly_wait_since_ms() const { return friendly_wait_since_ms_; }
+    void set_friendly_wait_since_ms(uint32 ms) { friendly_wait_since_ms_ = ms; }
+    uint32 friendly_wait_cooldown_until_ms() const { return friendly_wait_cooldown_until_ms_; }
+    void set_friendly_wait_cooldown_until_ms(uint32 ms) { friendly_wait_cooldown_until_ms_ = ms; }
+
     ManualTravelGoal manual_travel() const
     { std::lock_guard<std::mutex> lk(manual_travel_mtx_); return manual_travel_; }
-    void set_manual_travel(uint32 map, float x, float y, float z)
-    { std::lock_guard<std::mutex> lk(manual_travel_mtx_); manual_travel_ = { map, x, y, z, true }; }
+    void set_manual_travel(uint32 map, float x, float y, float z, bool no_wait = false)
+    {
+        {
+            std::lock_guard<std::mutex> lk(manual_travel_mtx_);
+            manual_travel_ = { map, x, y, z, true };
+        }
+        travel_wait_bypassed_.store(no_wait, std::memory_order_relaxed);
+        friendly_wait_since_ms_ = 0;
+    }
     void clear_manual_travel()
-    { std::lock_guard<std::mutex> lk(manual_travel_mtx_); manual_travel_ = {}; }
+    {
+        {
+            std::lock_guard<std::mutex> lk(manual_travel_mtx_);
+            manual_travel_ = {};
+        }
+        travel_wait_bypassed_.store(false, std::memory_order_relaxed);
+        friendly_wait_since_ms_ = 0;
+    }
 
     // POI progress stall detector (same-map travel). Returns true when the
     // 2D distance to the goal has not shrunk by >10y across a 60s window.
@@ -3805,6 +3839,12 @@ private:
     ObjectGuid     last_taxi_discover_fm_;
     ObjectGuid     last_homebind_innkeeper_;
     ManualTravelGoal manual_travel_;
+    std::atomic<uint8>  party_mode_{ uint8(PartyMode::FreeOpenWorld) };
+    std::atomic<bool>   party_mode_explicit_{ false };
+    std::atomic<bool>   travel_wait_bypassed_{ false };
+    bool                orbit_returning_{ false };
+    uint32              friendly_wait_since_ms_{ 0 };
+    uint32              friendly_wait_cooldown_until_ms_{ 0 };
     mutable std::mutex fallback_mtx_;        // guards fallback_plan_ / rally_point_ (parser writes, worker reads)
     FallbackPlan       fallback_plan_;
     RallyPoint         rally_point_;

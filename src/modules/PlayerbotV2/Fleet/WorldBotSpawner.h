@@ -157,6 +157,7 @@ private:
         uint32 zone_lo          = 0;
         uint32 zone_hi          = 0;
         uint32 leave_zone_ms    = 20000;   // Bots.LeaveZoneSec: a zone without a player for this long logs its bots out (0 = old rule only)
+        bool   one_per_account  = false;   // Playerbot.World.OnePerAccount: at most one online character per bot account (1:1 Soul)
         std::string plain_summary;         // for the start line
     };
 
@@ -183,6 +184,7 @@ private:
         // not in the map's count yet, so it is counted against FollowContinentMaxGrids by hand.
         bool   new_grid = false;
         uint32 new_grid_map = 0;
+        uint32 account_id = 0;
     };
 
     // A bot placed by us; not despawned until placed_ms + grace.
@@ -242,6 +244,7 @@ private:
     void StepOffStack(Player* bot);
     uint32 CountAmbientNear(Anchor const& a) const;
     std::unordered_map<uint32, uint32> AwakeByZone(Anchor const& a) const;
+    std::unordered_set<uint32> ActiveBotAccounts() const;
     uint32 SpawnRateFor(Anchor const& a) const;
     uint32 TargetFor(Anchor const& a) const;   // bubble size for this anchor: city_bots / zone_bots / bots_per_player
     // Plain bot numbers: each occupied place's number for this tick (rolled zone number, even share of the cap) and how many

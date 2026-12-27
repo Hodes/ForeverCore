@@ -1,4 +1,4 @@
-﻿#include "BotAI.h"
+#include "BotAI.h"
 #include "TownLife.h"
 #include "Fleet/GateDuels.h"
 #include "Fleet/BotPool.h"   // Pool::IsScenarioBot - a test character trades with nobody
@@ -716,6 +716,15 @@ bool BotAI::tank_leads_here(BotSnapshotView const& s) const
 {
     // Map::IsDungeon covers raid maps too; there only a raid group is led (a party there stays on its owner, raid_map_party_hold).
     return tank_lead_engaged() && s.is_in_dungeon() && !s.in_battleground() && (!s.is_in_raid() || s.in_raid_group());
+}
+
+BotAI::PartyMode BotAI::effective_party_mode(BotSnapshotView const& s) const
+{
+    if (!s.in_group() || s.is_in_instance() || s.is_in_dungeon() || s.is_in_raid() || s.in_battleground() || dungeon_active())
+        return PartyMode::Controlled;
+    if (!party_mode_explicit_.load(std::memory_order_relaxed) && !Services::Config().bridge().open_world_free_party)
+        return PartyMode::Controlled;
+    return PartyMode(party_mode_.load(std::memory_order_relaxed));
 }
 
 void BotAI::update_dungeon_autopilot_hold(BotSnapshotView s, GroupSnapshotView g)

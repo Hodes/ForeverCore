@@ -1,4 +1,4 @@
-﻿// State_InGroup - Cross-cutting layer that runs alongside the primary state
+// State_InGroup - Cross-cutting layer that runs alongside the primary state
 // whenever the bot is grouped. Today: keep within follow distance of the
 // leader when idle. Future: ready-checks, raid mark targeting, role hand-off.
 
@@ -1509,9 +1509,31 @@ void DispatchInGroup(BotAI& ai,
                 ai.set_last_rule_fired("ingroup:rest_leash");
         }
     }
+    BotAI::PartyMode const party_mode = ai.effective_party_mode(snapshot);
+    bool open_world_party_owns = false;
+    if (party_mode == BotAI::PartyMode::FreeOpenWorld)
+    {
+        open_world_party_owns = true;
+        ai.set_orbit_returning(false);
+    }
+    else if (party_mode == BotAI::PartyMode::Orbit)
+    {
+        if (dist > 32.0f)
+            ai.set_orbit_returning(true);
+        else if (dist <= 16.0f)
+            ai.set_orbit_returning(false);
+        if (!ai.orbit_returning())
+            open_world_party_owns = true;
+        else
+        {
+            formation_slot_active = false;
+            kFollowDistance = std::max(kFollowDistance, 10.0f);
+            kRecallSlack = std::max(kRecallSlack, 16.0f);
+        }
+    }
     bool const movement_owned_elsewhere =
         in_active_bg || dungeon_run_owns_movement || detour_leased || holding_position || order_owns_movement || raid_formation_owns ||
-        fight_owns_movement || snapshot.is_rooted() || rest_leash_holds;
+        fight_owns_movement || snapshot.is_rooted() || rest_leash_holds || open_world_party_owns;
     bool const refollow = ai.take_formation_refollow();
     // Owner formation: the bot's goal is its SLOT, recomputed every tick from the owner's live position and facing,
     // not "within the recall slack of the owner" (a slot ring wider than the slack, or any spot inside the ring,

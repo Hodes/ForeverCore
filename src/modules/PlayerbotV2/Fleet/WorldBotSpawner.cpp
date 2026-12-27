@@ -362,6 +362,7 @@ void WorldBotSpawner::LoadConfig()
     c.idle_swap_cd_ms  = uint32(std::clamp<int64>(sConfigMgr->GetIntDefault("Playerbot.World.IdleSwapCooldownSec", 180, true), 30, 3600)) * 1000u;
     c.jump_grace_ms    = uint32(sConfigMgr->GetIntDefault("Playerbot.World.JumpGraceSec", 20, true)) * 1000u;
     c.zone_grace_ms    = uint32(sConfigMgr->GetIntDefault("Playerbot.World.ZoneGraceSec", 300, true)) * 1000u;
+    c.one_per_account  = sConfigMgr->GetBoolDefault("Playerbot.World.OnePerAccount", false, true);
     c.despawn_per_tick = std::max<uint32>(1, uint32(sConfigMgr->GetIntDefault("Playerbot.World.DespawnPerTick", 5, true)));
     c.placed_grace_ms  = uint32(sConfigMgr->GetIntDefault("Playerbot.World.PlacedGraceSec", 30, true)) * 1000u;
     c.min_level        = std::clamp<uint32>(uint32(sConfigMgr->GetIntDefault("Playerbot.World.MinLevel", 10, true)), 1, 60);
@@ -1083,6 +1084,22 @@ std::unordered_map<uint32, uint32> WorldBotSpawner::AwakeByZone(Anchor const& a)
         if (!p || !p->IsInWorld() || p->GetMapId() != a.map || !owner_.IsAmbientBot(id, p)) return;
         if (InBubbleOf(a, p->GetPositionX(), p->GetPositionY())) ++out[p->GetZoneId()];
     });
+    return out;
+}
+
+std::unordered_set<uint32> WorldBotSpawner::ActiveBotAccounts() const
+{
+    std::unordered_set<uint32> out;
+    Services::Registry().for_each([&](BotId id, BotRegistryEntry const&)
+    {
+        Player* p = ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(id));
+        if (!p) return;
+        if (WorldSession const* sess = p->GetSession(); sess && sess->GetAccountId() != 0)
+            out.insert(sess->GetAccountId());
+    });
+    for (auto const& [guid, pd] : pending_)
+        if (pd.account_id != 0)
+            out.insert(pd.account_id);
     return out;
 }
 
@@ -2446,7 +2463,7 @@ void WorldBotSpawner::DriveSpawn(uint32 now_ms, std::vector<Anchor> const& ancho
         query_inflight_ = true;
         query_started_ms_ = now_ms;
         queries_.AddCallback(CharacterDatabase.AsyncQuery(Trinity::StringFormat(
-            "SELECT pv.character_guid_low, c.level, c.race, c.map, c.position_x, c.position_y, c.position_z FROM playerbot_v2_character pv "
+            "SELECT pv.character_guid_low, c.level, c.race, c.map, c.position_x, c.position_y, c.position_z, c.account FROM playerbot_v2_character pv "
             "JOIN characters c ON c.guid = pv.character_guid_low "
             "WHERE c.level BETWEEN {} AND {} AND c.online = 0 AND pv.distribution_level > 0 {}"
             "ORDER BY RAND() LIMIT {}",
@@ -4078,7 +4095,11 @@ void WorldBotSpawner::DriveSeed(uint32 now_ms)
         return;   // every (faction, bracket) is at its target
     bool const alliance = want.alliance;
     uint8 const level = uint8(urand(PoolBracketLo(want.bracket), std::min<uint32>(cfg_.max_level, PoolBracketHi(want.bracket))));
-    if (uint64 const guid = owner_.SpawnAmbientBot(level, alliance, uint8(0)))
+    std::unordered_set<uint32> active_accounts = cfg_.one_per_account ? ActiveBotAccounts() : std::unordered_set<uint32>{};
+    uint32 spawned_acct = 0;
+    if (uint64 const guid = owner_.SpawnAmbientBot(level, alliance, uint8(0),
+                                                   cfg_.one_per_account ? &active_accounts : nullptr,
+                                                   &spawned_acct))
     {
         seeding_[guid] = Seeding{ now_ms ? now_ms : 1u, 0 };
         ++pool_count_;
@@ -4110,7 +4131,7 @@ void WorldBotSpawner::DriveWake(uint32 now_ms, Anchor const& a, uint32 want)
     query_inflight_ = true;
     query_started_ms_ = now_ms;
     queries_.AddCallback(CharacterDatabase.AsyncQuery(Trinity::StringFormat(
-        "SELECT pv.character_guid_low, c.level, c.race, c.map, c.position_x, c.position_y, c.zone, c.position_z FROM playerbot_v2_character pv "
+        "SELECT pv.character_guid_low, c.level, c.race, c.map, c.position_x, c.position_y, c.zone, c.position_z, c.account FROM playerbot_v2_character pv "
         "JOIN characters c ON c.guid = pv.character_guid_low "
         "WHERE c.online = 0 AND pv.distribution_level > 0 AND c.map = {} AND c.level BETWEEN {} AND {} "
         "AND c.position_x BETWEEN {:.1f} AND {:.1f} AND c.position_y BETWEEN {:.1f} AND {:.1f} {}{}"
@@ -4133,10 +4154,14 @@ void WorldBotSpawner::DriveWake(uint32 now_ms, Anchor const& a, uint32 want)
             rule.capital = town;
             rule.anchor_zone = a.zone;
             std::vector<WakeCandidate> cands;
+            std::unordered_map<uint64, uint32> cand_account;
+            std::unordered_set<uint32> active_accounts = cfg_.one_per_account ? ActiveBotAccounts() : std::unordered_set<uint32>{};
             do
             {
                 Field* f = res->Fetch();
                 uint64 const guid = f[0].GetUInt64();
+                uint32 const acct = f[8].GetUInt32();
+                if (cfg_.one_per_account && acct != 0 && active_accounts.contains(acct)) continue;
                 if (pending_.contains(guid) || seeding_.contains(guid)) continue;
                 if (Services::Owners().GetOwner(guid).account_id != 0) continue;   // a companion is never a resident
                 if (::Playerbot::Pool::IsScenarioBot(guid)) continue;   // a scenario test character is never a resident (Tier 3 test gear)
@@ -4168,15 +4193,21 @@ void WorldBotSpawner::DriveWake(uint32 now_ms, Anchor const& a, uint32 want)
                 }
                 c.faction_ok = IsAllianceRace(f[2].GetUInt8()) == BotIsAllianceInZone(a.zone, a.alliance, urand(0, 99), FriendlyPctFor(cfg_.mix, a.zone));
                 cands.push_back(c);
+                cand_account[guid] = acct;
             } while (res->NextRow());
             // Never more than the target still lacks, and never past the global cap.
             uint32 const room = cfg_.max_bots > uint32(ambient_online_ + pending_.size())
                 ? cfg_.max_bots - uint32(ambient_online_ + pending_.size()) : 0u;
             for (uint64 const guid : SelectWakeShared(cands, rule, std::min(want, room), AwakeByZone(a)))
             {
+                uint32 const acct = cand_account[guid];
+                if (cfg_.one_per_account && acct != 0 && active_accounts.contains(acct)) continue;
                 auto lr = Services::SessionMgr().LoginBot(ObjectGuid::Create<HighGuid::Player>(guid));
                 if (!lr.ok) { ++n_login_failed_; continue; }
-                pending_[guid] = Pending{ a.guid, now, /*global*/ true, /*wake*/ true };   // already standing at home: no placement
+                if (acct != 0) active_accounts.insert(acct);
+                Pending pd{ a.guid, now, /*global*/ true, /*wake*/ true };
+                pd.account_id = acct;
+                pending_[guid] = pd;   // already standing at home: no placement
                 ++n_logged_in_;
                 ++n_woken_;
                 ++woken;
@@ -4302,7 +4333,7 @@ void WorldBotSpawner::DriveGlobalSpawn(uint32 now_ms, std::vector<Anchor> const&
     query_inflight_ = true;
     query_started_ms_ = now_ms;
     queries_.AddCallback(CharacterDatabase.AsyncQuery(Trinity::StringFormat(
-        "SELECT pv.character_guid_low, c.level, c.race, c.map, c.position_x, c.position_y, c.position_z FROM playerbot_v2_character pv "
+        "SELECT pv.character_guid_low, c.level, c.race, c.map, c.position_x, c.position_y, c.position_z, c.account FROM playerbot_v2_character pv "
         "JOIN characters c ON c.guid = pv.character_guid_low "
         "WHERE c.level BETWEEN {} AND {} AND c.online = 0 AND pv.distribution_level > 0 {}{}"
         "ORDER BY RAND() LIMIT {}",
@@ -4317,7 +4348,8 @@ void WorldBotSpawner::DriveGlobalSpawn(uint32 now_ms, std::vector<Anchor> const&
 void WorldBotSpawner::FinishSpawn(Anchor const& a, std::vector<bool> const& slots, std::vector<uint8> const& slot_levels,
                                   QueryResult res, bool global)
 {
-    struct Row { uint64 guid; bool alliance; bool used; bool in_hub; bool in_loaded_grid; uint32 map; uint8 level = 0; };
+    struct Row { uint64 guid; bool alliance; bool used; bool in_hub; bool in_loaded_grid; uint32 map; uint8 level = 0; uint32 account_id = 0; };
+    std::unordered_set<uint32> active_accounts = cfg_.one_per_account ? ActiveBotAccounts() : std::unordered_set<uint32>{};
     // FollowContinent keeps the filler's bots together: a row saved in a grid that is already loaded costs no new map memory.
     bool const follow = global && FillMapsActive() && !follow_maps_.empty();
     std::unordered_map<uint32, Map*> follow_map_ptr;     // map id -> its loaded continent map
@@ -4351,6 +4383,8 @@ void WorldBotSpawner::FinishSpawn(Anchor const& a, std::vector<bool> const& slot
         {
             Field* f = res->Fetch();
             uint64 const guid = f[0].GetUInt64();
+            uint32 const acct = f[7].GetUInt32();
+            if (cfg_.one_per_account && acct != 0 && active_accounts.contains(acct)) { ++skipped_online; continue; }
             if (pending_.contains(guid)) { ++skipped_pending; continue; }
             // Logged off by SpiralLogout less than an hour ago: it would log in where it was saved, at the camp that kept killing it,
             // and loop again (grindmove2, 12-14: Beroham 49 deaths on one graveyard spot across re-logins).
@@ -4392,7 +4426,7 @@ void WorldBotSpawner::FinishSpawn(Anchor const& a, std::vector<bool> const& slot
                 Map* const m = mp != follow_map_ptr.end() ? mp->second : nullptr;
                 in_loaded_grid = m && m->IsGridLoaded(f[4].GetFloat(), f[5].GetFloat());
             }
-            rows.push_back({ guid, IsAllianceRace(f[2].GetUInt8()), false, in_hub, in_loaded_grid, row_map, f[1].GetUInt8() });
+            rows.push_back({ guid, IsAllianceRace(f[2].GetUInt8()), false, in_hub, in_loaded_grid, row_map, f[1].GetUInt8(), acct });
         } while (res->NextRow());
     }
 
@@ -4439,6 +4473,7 @@ void WorldBotSpawner::FinishSpawn(Anchor const& a, std::vector<bool> const& slot
             for (Row& r : rows)
             {
                 if (r.used || r.alliance != want_alliance || (need_hub && !r.in_hub) || (need_loaded && !r.in_loaded_grid)) continue;
+                if (cfg_.one_per_account && r.account_id != 0 && active_accounts.contains(r.account_id)) continue;
                 // LiveLevelMix: a slot rolled at 60 (or above the zone) takes a pool bot of that kind, not whichever row came first.
                 if (mix && ::Playerbot::V2::Fleet::ClassOfLevel(r.level, mix_hi, int(cfg_.max_level))
                            != ::Playerbot::V2::Fleet::ClassOfLevel(slot_levels[i], mix_hi, int(cfg_.max_level)))
@@ -4457,7 +4492,10 @@ void WorldBotSpawner::FinishSpawn(Anchor const& a, std::vector<bool> const& slot
                 auto lr = Services::SessionMgr().LoginBot(ObjectGuid::Create<HighGuid::Player>(r.guid));
                 if (lr.ok)
                 {
-                    pending_[r.guid] = Pending{ a.guid, now, global };
+                    if (r.account_id != 0) active_accounts.insert(r.account_id);
+                    Pending np{ a.guid, now, global };
+                    np.account_id = r.account_id;
+                    pending_[r.guid] = np;
                     ++n_logged_in_;
                     if (follow)
                     {
@@ -4506,9 +4544,16 @@ void WorldBotSpawner::FinishSpawn(Anchor const& a, std::vector<bool> const& slot
             ++n_pool_full_;
             continue;
         }
-        if (uint64 const guid = owner_.SpawnAmbientBot(slot_levels[i], alliance, race))
+        uint32 spawned_acct = 0;
+        if (uint64 const guid = owner_.SpawnAmbientBot(slot_levels[i], alliance, race,
+                                                       cfg_.one_per_account ? &active_accounts : nullptr,
+                                                       &spawned_acct))
         {
-            pending_[guid] = Pending{ a.guid, now, global };
+            if (spawned_acct != 0)
+                active_accounts.insert(spawned_acct);
+            Pending np{ a.guid, now, global };
+            np.account_id = spawned_acct;
+            pending_[guid] = np;
             ++n_created_;
             PoolCountCreated(budget, slot);
             pool_count_ = budget.core;

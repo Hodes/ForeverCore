@@ -168,14 +168,14 @@ void BotAccountMgr::BackfillBnetAccountsForPool_locked()
             backfilled);
 }
 
-uint32 BotAccountMgr::AcquireSlot()
+uint32 BotAccountMgr::AcquireSlot(std::unordered_set<uint32> const* avoid_accounts)
 {
     std::unique_lock lk(mtx_);
 
-    // First pass: any existing account with room?
+    // First pass: any existing account with room (and not already active when OnePerAccount is on)?
     for (auto& [acct, count] : pool_)
     {
-        if (count < MAX_CHARS_PER_ACCOUNT)
+        if (count < MAX_CHARS_PER_ACCOUNT && (!avoid_accounts || !avoid_accounts->contains(acct)))
             return acct;
     }
 

@@ -77,6 +77,10 @@ enum class Act : std::uint8_t
     Step,       // move a few yards and wait there: "dir" back / forward / left / right (as the asking player faces) or away / closer
                 // (from him), "yards" 1-20 (default 5). "step back", "move left", "get out of the fire".
     SignCharter, // sign the guild charter the asking player carries ("can you sign my charter?"), as his Request Signature would
+    InviteGroup, // invite the asking player to the bot's group (or form a new group with him)
+    TravelTo,    // long-distance organic travel via manual_travel (place, map/x/y, or speaker)
+    PartyFree,   // open-world free party mode (bot keeps its own movement/goals while grouped)
+    PartyOrbit,  // open-world orbit party mode ("vem junto": stays loosely nearby 16-32y)
     Count
 };
 
@@ -96,8 +100,11 @@ struct Action
     std::uint32_t quest = 0;     // accept_quest / drop_quest / turn_in / share_quest
     std::string   emote;         // emote: the word ("wave")
     std::string   spell;         // cast: the spell's name as the chat_in's "spells" list gives it ("Fireball")
-    bool          has_point = false;   // go_to: "x" and "y" (and maybe "z") given
+    bool          has_point = false;   // go_to / travel_to: "x" and "y" (and maybe "z") given
     bool          has_z = false;
+    bool          has_map = false;     // travel_to: optional "map" id
+    std::uint32_t map_id = 0;
+    bool          no_wait = false;     // travel_to: skip friendly party wait if player asked bot to go ahead
     float         x = 0, y = 0, z = 0;
     std::string   place;         // go_to: a place in the zone by name ("inn", "mailbox", "flight master", "Goldshire")
     std::string   order;         // order: the parser words, already checked and normalized by SafeOrder

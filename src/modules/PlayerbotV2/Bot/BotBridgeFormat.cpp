@@ -437,6 +437,13 @@ void ReadAction(FlatObject const& o, std::string const& word, Action& a, std::st
         a.yards = std::clamp(yd, 1.0f, 20.0f);
     a.has_point = ToFloat(o, "x", a.x) && ToFloat(o, "y", a.y);
     a.has_z = a.has_point && ToFloat(o, "z", a.z);
+    if (auto it = o.find("map"); it != o.end() && !it->second.empty())
+    {
+        a.has_map = true;
+        a.map_id = std::uint32_t(std::min<std::uint64_t>(ToU64(it->second), 0xFFFFFFFFu));
+    }
+    if (auto it = o.find("no_wait"); it != o.end())
+        a.no_wait = (it->second == "1" || it->second == "true");
 
     auto bad = [&](std::string why) { error = std::move(why); a.act = Act::None; };
     switch (a.act)
@@ -453,6 +460,10 @@ void ReadAction(FlatObject const& o, std::string const& word, Action& a, std::st
         case Act::GoTo:
             if (!a.ref && !a.has_point && a.place.empty() && a.target != "speaker" && a.target != "owner")
                 bad("go_to: give \"ref\", \"place\", \"x\" and \"y\", or \"target\":\"speaker\"");
+            break;
+        case Act::TravelTo:
+            if (!a.has_point && a.place.empty() && !a.target.empty() && a.target != "speaker" && a.target != "owner")
+                bad("travel_to: give \"place\", \"x\" and \"y\", or \"target\":\"speaker\"");
             break;
         case Act::Order:
         {
@@ -544,7 +555,7 @@ bool ParseReplyLine(std::string const& line, Reply& out, std::string& error)
         return false;
     }
     // general / trade: only for the answer to a channel post the server asked for (BotBridge checks it).
-    static char const* const kChannels[] = { "", "say", "party", "raid", "whisper", "yell", "general", "trade" };
+    static char const* const kChannels[] = { "", "say", "party", "raid", "whisper", "yell", "general", "trade", "guild", "lfg" };
     if (std::find_if(std::begin(kChannels), std::end(kChannels), [&](char const* c) { return out.channel == c; }) == std::end(kChannels))
     {
         error = "unknown channel \"" + out.channel + "\"";
@@ -732,7 +743,8 @@ constexpr ActWord kActs[] = {
     { Act::ShareQuest, "share_quest" }, { Act::Unstuck, "unstuck" }, { Act::Sit, "sit" }, { Act::Stand, "stand" },
     { Act::Mount, "mount" }, { Act::Dismount, "dismount" }, { Act::Emote, "emote" }, { Act::Cast, "cast" },
     { Act::Order, "order" }, { Act::Trade, "trade" }, { Act::Step, "step" },
-    { Act::SignCharter, "sign_charter" },
+    { Act::SignCharter, "sign_charter" }, { Act::InviteGroup, "invite_group" },
+    { Act::TravelTo, "travel_to" }, { Act::PartyFree, "party_free" }, { Act::PartyOrbit, "party_orbit" },
 };
 
 struct EmoteWord { char const* word; std::uint32_t id; };
@@ -773,6 +785,10 @@ Act ParseAct(std::string const& word)
     if (w == "give" || w == "give_items" || w == "open_trade") return Act::Trade;
     if (w == "move" || w == "sidestep" || w == "step_aside" || w == "back_up" || w == "step_back") return Act::Step;
     if (w == "sign" || w == "sign_petition" || w == "signcharter" || w == "sign_guild_charter") return Act::SignCharter;
+    if (w == "invite" || w == "party_invite" || w == "invite_player" || w == "invite_to_group") return Act::InviteGroup;
+    if (w == "travel" || w == "travelto" || w == "go_far") return Act::TravelTo;
+    if (w == "free_party" || w == "roam_free" || w == "open_party" || w == "partyfree") return Act::PartyFree;
+    if (w == "orbit" || w == "orbit_party" || w == "come_along" || w == "partyorbit") return Act::PartyOrbit;
     return Act::None;
 }
 
@@ -997,6 +1013,14 @@ char const* CheckActionContext(Act a, ActionContext const& ctx)
 {
     if (a == Act::None || a == Act::Count)
         return "no action";
+    if (a == Act::InviteGroup && !ctx.has_speaker)
+        return "nobody asked for an invite";
+    if ((a == Act::PartyFree || a == Act::PartyOrbit) && ctx.in_instance)
+        return "in a dungeon, raid or battleground I stay in controlled formation";
+    if ((a == Act::PartyFree || a == Act::PartyOrbit) && !ctx.grouped_with_human)
+        return "I am not in a group with a player right now";
+    if (a == Act::TravelTo && ctx.in_instance)
+        return "not in a dungeon, raid or battleground (the bots' own logic leads there)";
     bool const harmless = a == Act::Emote || a == Act::Sit || a == Act::Stand;
     if (ctx.owned)
     {

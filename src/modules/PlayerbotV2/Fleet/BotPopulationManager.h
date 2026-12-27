@@ -331,7 +331,9 @@ public:
     // Creates one new pool character at `level` and queues its login, outside the reconcile budgets and without the
     // TotalTarget-based pool cap (the world spawner enforces its own). Returns the guid counter, 0 on failure.
     // `race` (0 = the weighted roll) fixes the race: Classic 1.60 Skyborne residents of Zephras Isle.
-    uint64 SpawnAmbientBot(uint8 level, bool alliance, uint8 race = 0);
+    uint64 SpawnAmbientBot(uint8 level, bool alliance, uint8 race = 0,
+                           std::unordered_set<uint32> const* avoid_accounts = nullptr,
+                           uint32* out_account_id = nullptr);
     // Deletes one temporary world bot (the variable pool, PoolBudget.h) with the server's own character delete. The caller has
     // checked the row; this checks the live state again (online, owned, in a group) and refuses a bot that is in use.
     bool RetireVariableBot(uint64 guid_low, uint32 account, std::string const& name);
@@ -542,7 +544,9 @@ private:
     // character's GUID counter, or 0 on failure. Decrements the faction's
     // per-cycle spawn budget on success.
     // `own_budget`: the world spawner enforces its own pool budgets, so the shaper's 1.10x-of-TotalTarget spawn cap does not apply.
-    uint64 SpawnNew(uint8 level, bool alliance, uint8 race_hint = 0, bool own_budget = false);
+    uint64 SpawnNew(uint8 level, bool alliance, uint8 race_hint = 0, bool own_budget = false,
+                    std::unordered_set<uint32> const* avoid_accounts = nullptr,
+                    uint32* out_account_id = nullptr);
 
     // Login an offline bot character. Decrements the faction's per-cycle
     // login budget on success. Returns true on success.

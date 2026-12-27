@@ -3,6 +3,7 @@
 // PartyChatIntent through the per-bot intent queue.
 
 #include "BotChatReactor.h"
+#include "BotBridge.h"
 #include "BotChatModel.h"
 #include "BotConversation.h"
 #include "TownLife.h"
@@ -1230,6 +1231,43 @@ void BotChatReactor::ReactGuild(Player* sender, uint64 guild_id, std::string con
 
     const std::string norm = Normalize(msg);
     if (norm.size() < 2) return;
+
+    // When the external Bot Bridge answers chat, pick the best online bot
+    // (addressed by name first, then highest guild rank) without requiring
+    // English keyword matches, so Portuguese/natural guild questions work.
+    if (BotBridge::ChatOn() && Services::Config().bridge().guild_chat)
+    {
+        BotRegistry& bridge_reg = Services::Registry();
+        Player* best_bot = nullptr;
+        uint8   best_rank = 255;
+        bool    best_addr = false;
+        for (auto const& [mguid, member] : g->GetMembers())
+        {
+            if (!member.IsOnline() || mguid == sender->GetGUID()) continue;
+            Player* mp = ObjectAccessor::FindConnectedPlayer(mguid);
+            if (!mp || !mp->GetSession() || !mp->GetSession()->IsBot() || !mp->IsAlive()) continue;
+            BotId const mid = mguid.GetCounter();
+            if (!bridge_reg.has(mid)) continue;
+            BotAI* ai = bridge_reg.ai(mid);
+            if (!ai || ai->personality().verbosity == Verbosity::Silent) continue;
+            std::string const first = FirstNameLower(mp->GetName());
+            bool const addr = !first.empty() && first.size() >= 3 && ContainsWord(norm, first.c_str());
+            uint8 const rank = static_cast<uint8>(member.GetRankId());
+            if (!best_bot || (addr && !best_addr) || (addr == best_addr && rank < best_rank))
+            {
+                best_bot = mp;
+                best_rank = rank;
+                best_addr = addr;
+            }
+        }
+        if (best_bot && BotBridge::ReportChat(best_bot, sender, "guild", msg, std::string()))
+        {
+            std::lock_guard<std::mutex> lk(s_guild_react_mtx);
+            PruneStale(s_last_guild_react_ms, now_ms, 2u * kPerGuildReactCooldownMs, kReactMapPruneThreshold);
+            s_last_guild_react_ms[guild_id] = now_ms;
+            return;
+        }
+    }
 
     // Walk guild members; pick the highest-rank online bot whose
     // classifier produces a non-None reply for the message. Officer+

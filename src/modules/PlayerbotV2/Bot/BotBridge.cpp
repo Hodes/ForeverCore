@@ -8,6 +8,7 @@
 #include "BotIntentEmitter.h"
 #include "BotRegistry.h"
 #include "BotSnapshot.h"
+#include "ChannelChat.h"
 #include "ChannelTalk.h"
 #include "ClassicUpkeep.h"
 #include "Quest/CompanionQuest.h"
@@ -47,6 +48,7 @@
 #include "PetitionMgr.h"
 #include "Player.h"
 #include "QuestDef.h"
+#include "SocialMgr.h"
 #include "SpellAuraEffects.h"
 #include "SpellHistory.h"
 #include "SpellInfo.h"
@@ -288,11 +290,13 @@ Player* FindBot(BotId id)
     return ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(id));
 }
 
-// Fills the bot part of an event (name, class, level, zone, position, quest).
+// Fills the bot part of an event (name, class, level, zone, position, quest, vitals, party mode, active quests).
 void FillBot(Event& e, Player* p, uint32 quest_id)
 {
     e.bot = p->GetName();
     e.guid = p->GetGUID().GetCounter();
+    if (WorldSession const* sess = p->GetSession())
+        e.numbers.emplace_back("account", int64(sess->GetAccountId()));
     e.cls = ClassName(p->GetClass());
     e.race = RaceName(p->GetRace());
     e.level = p->GetLevel();
@@ -303,10 +307,66 @@ void FillBot(Event& e, Player* p, uint32 quest_id)
     e.y = p->GetPositionY();
     e.z = p->GetPositionZ();
     e.has_pos = true;
-    if (!quest_id)
-        for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE && !quest_id; ++slot)
-            if (uint32 const q = p->GetQuestSlotQuestId(slot); q && p->GetQuestStatus(q) == QUEST_STATUS_INCOMPLETE)
-                quest_id = q;
+    e.numbers.emplace_back("hp_pct", int64(std::clamp(int(p->GetHealthPct()), 0, 100)));
+    int64 mana_pct = -1;
+    if (p->GetMaxPower(POWER_MANA) > 0)
+        mana_pct = int64(std::clamp(int(uint64(p->GetPower(POWER_MANA)) * 100u / uint64(p->GetMaxPower(POWER_MANA))), 0, 100));
+    e.numbers.emplace_back("mana_pct", mana_pct);
+    e.numbers.emplace_back("in_combat", p->IsInCombat() ? 1 : 0);
+    if (BotAI* ai = Services::Registry().ai(p->GetGUID().GetCounter()))
+    {
+        bool const in_inst = p->GetMap() && p->GetMap()->Instanceable();
+        char const* mode = "controlled";
+        if (p->GetGroup() && !in_inst && !ai->dungeon_active())
+        {
+            auto const raw = ai->raw_party_mode();
+            if (raw == BotAI::PartyMode::FreeOpenWorld)
+                mode = "free";
+            else if (raw == BotAI::PartyMode::Orbit)
+                mode = "orbit";
+        }
+        e.fields.emplace_back("party_mode", mode);
+        e.numbers.emplace_back("traveling", ai->manual_travel().set ? 1 : 0);
+    }
+    std::string quests_json = "[";
+    int q_count = 0;
+    for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+    {
+        uint32 const q = p->GetQuestSlotQuestId(slot);
+        if (!q)
+            continue;
+        QuestStatus const st = p->GetQuestStatus(q);
+        if (st != QUEST_STATUS_INCOMPLETE && st != QUEST_STATUS_COMPLETE)
+            continue;
+        if (!quest_id && st == QUEST_STATUS_INCOMPLETE)
+            quest_id = q;
+        if (q_count < 5)
+        {
+            Quest const* qt = sObjectMgr->GetQuestTemplate(q);
+            if (qt)
+            {
+                std::string prog;
+                for (auto const& obj : qt->Objectives)
+                {
+                    if (obj.Flags & (QUEST_OBJECTIVE_FLAG_HIDDEN | QUEST_OBJECTIVE_FLAG_PART_OF_PROGRESS_BAR))
+                        continue;
+                    if (obj.IsStoringValue() && obj.Amount > 0)
+                    {
+                        int32 const cur = p->GetQuestObjectiveData(obj);
+                        if (!prog.empty()) prog += ", ";
+                        prog += std::to_string(cur) + "/" + std::to_string(obj.Amount);
+                    }
+                }
+                if (q_count > 0) quests_json += ",";
+                quests_json += "{\"id\":" + std::to_string(q) + ",\"name\":\"" + JsonEscape(qt->GetLogTitle()) + "\",\"done\":" +
+                               (st == QUEST_STATUS_COMPLETE ? "1" : "0") + ",\"prog\":\"" + JsonEscape(prog) + "\"}";
+                ++q_count;
+            }
+        }
+    }
+    quests_json += "]";
+    if (q_count > 0)
+        e.raw.emplace_back("quests", std::move(quests_json));
     if (quest_id)
     {
         e.quest_id = quest_id;
@@ -400,6 +460,21 @@ void Start(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
         std::ofstream f(g_dir / kRunningFlag, std::ios::trunc);
         f << IsoTime(UtcNow()) << '\n';
     }
+    V2::ChannelChat::SetAnswerHook([](Player* bot, Player* sender, uint32 channel_id, std::string const& msg) -> bool
+    {
+        if (!BotBridge::ChatOn() || !Services::Config().bridge().channel_replies)
+            return false;
+        char const* ch = nullptr;
+        if (channel_id == 1)
+            ch = "general";
+        else if (channel_id == 2)
+            ch = "trade";
+        else if (channel_id == V2::ChannelChat::LfgChannelId() && channel_id != 0)
+            ch = "lfg";
+        else
+            return false;
+        return BotBridge::ReportChat(bot, sender, ch, msg, std::string()) != 0;
+    });
     TC_LOG_INFO("server.loading", "[PlayerbotV2] Bot bridge on: events and replies in {}{}.", g_dir.string(),
                 unclean ? " (the last run did not stop cleanly)" : "");
 }
@@ -408,6 +483,7 @@ void Stop(char const* why)
 {
     if (!g_started)
         return;
+    V2::ChannelChat::SetAnswerHook(nullptr);
     Event e;
     e.type = "stop";
     e.detail = why;
@@ -557,10 +633,19 @@ void Say(BotId bot, std::string const& channel, std::string const& to, std::stri
         it.body = ChatIntent{PartyChatIntent{std::move(text)}};
     else if (channel == "raid")
         it.body = ChatIntent{RaidChatIntent{std::move(text)}};
+    else if (channel == "guild")
+        it.body = ChatIntent{GuildChatIntent{std::move(text)}};
     else if (channel == "yell")
         it.body = ChatIntent{YellChatIntent{std::move(text)}};
     else if (channel == "general" || channel == "trade")
         it.body = ChatIntent{ChannelChatIntent{uint8(channel == "trade" ? 2 : 1), std::move(text)}};
+    else if (channel == "lfg")
+    {
+        uint32 const lfg_id = V2::ChannelChat::LfgChannelId();
+        if (!lfg_id)
+            return;
+        it.body = ChatIntent{ChannelChatIntent{uint8(lfg_id), std::move(text)}};
+    }
     else
         it.body = ChatIntent{SayChatIntent{std::move(text)}};
     it.defer_until_ms = now_ms + typing_ms;
@@ -1229,6 +1314,8 @@ std::string RunAction(ConfigReader::BridgeConfig const& cfg, Player* bot, Player
             if (std::string w = close_to(who, 50.0f); !w.empty())
                 return w;
             g_leash.erase(id);
+            ai->set_party_mode(BotAI::PartyMode::Controlled, true);
+            ai->clear_manual_travel();
             detail = "following " + who->GetName();
             if (controls && who == speaker)
                 return order("follow");
@@ -1251,10 +1338,33 @@ std::string RunAction(ConfigReader::BridgeConfig const& cfg, Player* bot, Player
         case Act::Resume:
             g_leash.erase(id);
             detail = "back to my own plans";
+            if (bot->GetGroup() && bot->GetMap() && !bot->GetMap()->Instanceable())
+                ai->set_party_mode(BotAI::PartyMode::FreeOpenWorld, true);
             if (controls)
                 return order("resume");
             ai->exit_manual();
             ai->release_owner_lead(false);
+            return {};
+        case Act::PartyFree:
+            if (!bot->GetMap() || bot->GetMap()->Instanceable())
+                return "in a dungeon, raid or battleground I stay in controlled formation";
+            g_leash.erase(id);
+            ai->set_party_mode(BotAI::PartyMode::FreeOpenWorld, true);
+            ai->set_owner_follow_order(false);
+            ai->exit_manual();
+            if (ai->manual_travel().set)
+                ai->set_travel_wait_bypassed(true);
+            detail = "free open-world party mode";
+            return {};
+        case Act::PartyOrbit:
+            if (!bot->GetMap() || bot->GetMap()->Instanceable())
+                return "in a dungeon, raid or battleground I stay in controlled formation";
+            g_leash.erase(id);
+            ai->set_party_mode(BotAI::PartyMode::Orbit, true);
+            ai->clear_manual_travel();
+            ai->exit_manual();
+            ai->set_owner_follow_order(false);
+            detail = "orbiting nearby";
             return {};
         case Act::Attack:
         {
@@ -1360,15 +1470,121 @@ std::string RunAction(ConfigReader::BridgeConfig const& cfg, Player* bot, Player
                 detail = "walking to " + who->GetName();
             }
             if (bot->GetExactDist2d(x, y) > float(cfg.actions_max_goto_yards))
+            {
+                if (bot->GetMap() && !bot->GetMap()->Instanceable() && (a.has_point || !a.place.empty() || a.target == "speaker" || a.target == "owner"))
+                {
+                    g_leash.erase(id);
+                    ai->exit_manual();
+                    ai->set_owner_follow_order(false);
+                    if (bot->GetGroup())
+                        ai->set_party_mode(BotAI::PartyMode::FreeOpenWorld, true);
+                    ai->set_manual_travel(bot->GetMapId(), x, y, z, a.no_wait);
+                    if (speaker)
+                        ai->set_last_owner_name(speaker->GetName());
+                    detail = detail.empty() ? "travelling there" : ("travelling to " + detail.substr(detail.find("to ") == std::string::npos ? 0 : detail.find("to ") + 3));
+                    return {};
+                }
                 return fmt::format("that is more than {} yards away (walking only, no travel)", cfg.actions_max_goto_yards);
+            }
             PathGenerator path(bot);
             path.CalculatePath(x, y, z, false);
             if (path.GetPathType() & PATHFIND_NOPATH)
+            {
+                if (bot->GetMap() && !bot->GetMap()->Instanceable() && bot->GetExactDist2d(x, y) > 60.0f)
+                {
+                    g_leash.erase(id);
+                    ai->exit_manual();
+                    ai->set_owner_follow_order(false);
+                    if (bot->GetGroup())
+                        ai->set_party_mode(BotAI::PartyMode::FreeOpenWorld, true);
+                    ai->set_manual_travel(bot->GetMapId(), x, y, z, a.no_wait);
+                    if (speaker)
+                        ai->set_last_owner_name(speaker->GetName());
+                    return {};
+                }
                 return "I can't find a way to walk there";
+            }
             g_leash.erase(id);
             PushIntent(id, MoveToIntent{ x, y, z, true });
             ai->enter_manual(BotAI::OwnerCommand::Stay, ObjectGuid::Empty, now_ms, 180000);
             ai->set_owner_follow_order(false);
+            if (speaker)
+                ai->set_last_owner_name(speaker->GetName());
+            return {};
+        }
+        case Act::TravelTo:
+        {
+            if (!bot->GetMap() || bot->GetMap()->Instanceable())
+                return "not in a dungeon, raid or battleground (the bots' own logic leads there)";
+            uint32 dest_map = bot->GetMapId();
+            float x = 0, y = 0, z = bot->GetPositionZ();
+            if (a.has_point)
+            {
+                dest_map = a.has_map ? a.map_id : bot->GetMapId();
+                x = a.x;
+                y = a.y;
+                if (a.has_z)
+                    z = a.z;
+                else if (dest_map == bot->GetMapId())
+                {
+                    float const gz = bot->GetMap()->GetHeight(bot->GetPhaseShift(), x, y, MAX_HEIGHT, true, 500.0f);
+                    if (gz > INVALID_HEIGHT)
+                        z = gz;
+                }
+                detail = !a.place.empty() ? ("travelling to " + a.place) : fmt::format("travelling to ({:.0f}, {:.0f})", x, y);
+            }
+            else if (!a.place.empty())
+            {
+                Position at;
+                std::string where;
+                if (std::string w = FindPlace(bot, a.place, float(cfg.actions_max_goto_yards), at, where); w.empty())
+                {
+                    at.GetPosition(x, y, z);
+                    detail = "travelling to " + where;
+                }
+                else
+                {
+                    GameTele const* gt = sObjectMgr->GetGameTele(a.place);
+                    if (!gt)
+                    {
+                        std::string needle = a.place;
+                        std::transform(needle.begin(), needle.end(), needle.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+                        for (auto const& [tid, tele] : sObjectMgr->GetGameTeleMap())
+                        {
+                            std::string tname = tele.name;
+                            std::transform(tname.begin(), tname.end(), tname.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+                            if (tname.find(needle) != std::string::npos)
+                            {
+                                if (!gt || (tele.mapId == bot->GetMapId() && gt->mapId != bot->GetMapId()))
+                                    gt = &tele;
+                            }
+                        }
+                    }
+                    if (!gt)
+                        return "I don't know where " + a.place + " is";
+                    dest_map = gt->mapId;
+                    x = gt->position_x;
+                    y = gt->position_y;
+                    z = gt->position_z;
+                    detail = "travelling to " + gt->name;
+                }
+            }
+            else
+            {
+                Player* who = person(a.target);
+                if (!who)
+                    return person_missing(a.target);
+                if (who->GetMap() != bot->GetMap())
+                    return "they are on a different continent right now";
+                who->GetPosition(x, y, z);
+                detail = "travelling to " + who->GetName();
+            }
+            g_leash.erase(id);
+            ai->exit_manual();
+            ai->set_owner_follow_order(false);
+            if (bot->GetGroup())
+                ai->set_party_mode(BotAI::PartyMode::FreeOpenWorld, true);
+            ai->set_manual_travel(dest_map, x, y, z, a.no_wait);
             if (speaker)
                 ai->set_last_owner_name(speaker->GetName());
             return {};
@@ -1574,6 +1790,29 @@ std::string RunAction(ConfigReader::BridgeConfig const& cfg, Player* bot, Player
                 case V2::CharterSignResult::OwnerCantSign:  return "that is my own charter";
                 default:                                return "that charter is gone";
             }
+        }
+        case Act::InviteGroup:
+        {
+            if (!speaker)
+                return "nobody asked for an invite";
+            if (speaker->GetGUID() == bot->GetGUID())
+                return "I can't invite myself";
+            if (bot->GetTeam() != speaker->GetTeam())
+                return "we are of different factions";
+            if (speaker->GetGroup() || speaker->GetGroupInvite())
+                return "you are already in a group or have a pending invite";
+            if (speaker->GetSocial() && speaker->GetSocial()->HasIgnore(bot->GetGUID(), bot->GetSession()->GetAccountGUID()))
+                return "you have me ignored";
+            if (Group* g = bot->GetGroup())
+            {
+                if (g->IsFull())
+                    return "my group is already full";
+                if (!g->IsLeader(bot->GetGUID()) && !g->IsAssistant(bot->GetGUID()))
+                    return "I'm not the leader of my group";
+            }
+            PushIntent(id, InviteToGroupIntent{ speaker->GetGUID() });
+            detail = "invited " + speaker->GetName() + " to group";
+            return {};
         }
         case Act::Step:
         {
@@ -1825,8 +2064,9 @@ void HandleReplies(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
             bot = ask.bot;
             if (Player* p = FindBot(bot))
                 bot_name = p->GetName();
-            // A channel post goes where the server asked for it; a chat answer never goes to General or Trade.
-            if (channel.empty() || ask.channel == "general" || ask.channel == "trade" || channel == "general" || channel == "trade")
+            // A channel post goes where the server asked for it; a chat answer never goes to General, Trade, LFG or Guild unexpectedly.
+            if (channel.empty() || ask.channel == "general" || ask.channel == "trade" || ask.channel == "lfg" || ask.channel == "guild" ||
+                channel == "general" || channel == "trade" || channel == "lfg")
                 channel = ask.channel;
             if (channel == "whisper" && to.empty())
                 to = ask.sender;
@@ -1858,7 +2098,9 @@ void HandleReplies(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
                 channel = "say";
             if ((channel == "party" || channel == "raid") && !p->GetGroup())
                 text.clear();
-            if (channel == "general" || channel == "trade")
+            if (channel == "guild" && !p->GetGuildId())
+                text.clear();
+            if (channel == "general" || channel == "trade" || channel == "lfg")
                 text.clear();   // a bot posts in a channel only when the server asked for that post
             // Lines a bot says on its own: at most one every BotLineGapMs.
             if (auto g = g_last_line_ms.find(bot); !text.empty() && g != g_last_line_ms.end() && now_ms - g->second < cfg.bot_line_gap_ms)
@@ -1872,17 +2114,25 @@ void HandleReplies(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
             ActionOutcome const done = HandleAction(cfg, bot, bot_name, r.reply_to, answers ? &ask : nullptr, r, read_ms, now_ms);
             if (answers && !ask.group.empty() && r.action_error.empty() && IsGroupAct(r.action.act))
                 QueueGroupFollowups(bot, ask, r, read_ms, now_ms);
-            std::string const said = text;
-            text = LineAfterAction(r.action.act, done.ok, done.speaks_later, done.why, text);
-            if (!answers && !done.ok)
-                text.clear();   // a line of the program's own: nobody asked, nobody needs a "sorry"
-            if (text != said)
-                TC_LOG_INFO("playerbot.v2", "[bridge] {}'s line \"{}\" {} (action {})", bot_name, said,
-                            text.empty() ? "not said" : "said as \"" + text + "\"", done.ok ? "speaks for itself" : "refused");
-            if ((channel == "say" || channel == "yell") && !text.empty() && !done.ok && answers && !ask.sender.empty())
+            if (!done.ok && answers && cfg.delegate_refusal && g_client_alive)
             {
-                channel = "whisper";   // a "sorry" goes to the one who asked, not to the whole street
-                to = ask.sender;
+                text.clear();
+                TC_LOG_INFO("playerbot.v2", "[bridge] refusal delegated to bridge for {} (reply_to={})", bot_name, r.reply_to);
+            }
+            else
+            {
+                std::string const said = text;
+                text = LineAfterAction(r.action.act, done.ok, done.speaks_later, done.why, text);
+                if (!answers && !done.ok)
+                    text.clear();   // a line of the program's own: nobody asked, nobody needs a "sorry"
+                if (text != said)
+                    TC_LOG_INFO("playerbot.v2", "[bridge] {}'s line \"{}\" {} (action {})", bot_name, said,
+                                text.empty() ? "not said" : "said as \"" + text + "\"", done.ok ? "speaks for itself" : "refused");
+                if ((channel == "say" || channel == "yell") && !text.empty() && !done.ok && answers && !ask.sender.empty())
+                {
+                    channel = "whisper";   // a "sorry" goes to the one who asked, not to the whole street
+                    to = ask.sender;
+                }
             }
         }
         if (!text.empty() && ask.deadline_ms)
@@ -2277,10 +2527,55 @@ uint64 WriteChannelTalk(ConfigReader::BridgeConfig const& cfg, Player* bot, uint
     return e.id;
 }
 
+// Audience Gate helpers: avoid generating LLM talk/channel lines when no real player can read them.
+bool HasRealPlayerWithin(Player const* bot, float range)
+{
+    if (!bot || !bot->IsInWorld() || !bot->GetMap())
+        return false;
+    Map::PlayerList const& players = bot->GetMap()->GetPlayers();
+    for (auto const& itr : players)
+    {
+        Player const* p = itr.GetSource();
+        if (!p || p == bot || !p->IsInWorld())
+            continue;
+        WorldSession const* sess = p->GetSession();
+        if (!sess || sess->IsBot())
+            continue;
+        if (bot->IsWithinDistInMap(p, range))
+            return true;
+    }
+    return false;
+}
+
+bool HasRealChannelListener(uint32 team, uint8 channel_id, uint32 zone_id)
+{
+    for (auto const& [account, session] : sWorld->GetAllSessions())
+    {
+        if (!session || session->IsBot())
+            continue;
+        Player const* p = session->GetPlayer();
+        if (!p || !p->IsInWorld())
+            continue;
+        if (uint32(p->GetTeam()) != team)
+            continue;
+        if (channel_id == 2)
+        {
+            AreaTableEntry const* z = sAreaTableStore.LookupEntry(p->GetZoneId());
+            if (z && z->GetFlags().HasFlag(AreaFlags::AllowTradeChannel))
+                return true;
+        }
+        else if (p->GetZoneId() == zone_id)
+            return true;
+    }
+    return false;
+}
+
 void WritePost(ConfigReader::BridgeConfig const& cfg, Post const& p, uint32 now_ms)
 {
     Player* bot = FindBot(p.bot);
     if (!bot || !bot->IsInWorld())
+        return;
+    if (cfg.audience_gate && !HasRealChannelListener(uint32(bot->GetTeam()), p.channel_id, bot->GetZoneId()))
         return;
     std::string scene = fmt::format("You are in {}. You write ONE post in the {} channel, the way players post there: short, with the "
         "usual shorthand when it fits (WTS, WTB, LFM, LFG, LF1M, pst, PM me, any1, ty). What it is about: {}.", AreaName(bot->GetZoneId()),
@@ -2302,6 +2597,33 @@ struct Greet { BotId bot = 0; ObjectGuid player; uint32 queued_ms = 0; };
 std::vector<Greet> g_greets;   // g_moment_mtx
 
 // A greeting the passer-by rule asked for: the program writes one short /say line to the player the bot just waved at.
+struct TravelArrived { BotId bot = 0; uint32 map_id = 0; float x = 0.f, y = 0.f; };
+std::vector<TravelArrived> g_travel_arrived;   // g_moment_mtx
+
+void DrainTravelArrived()
+{
+    std::vector<TravelArrived> list;
+    {
+        std::lock_guard<std::mutex> lk(g_moment_mtx);
+        if (g_travel_arrived.empty())
+            return;
+        list.swap(g_travel_arrived);
+    }
+    for (TravelArrived const& ta : list)
+    {
+        Player* bot = FindBot(ta.bot);
+        if (!bot || !bot->IsInWorld())
+            continue;
+        Event e;
+        e.type = "travel_arrived";
+        FillBot(e, bot, 0);
+        e.numbers.emplace_back("dest_map", int64(ta.map_id));
+        e.detail = fmt::format("arrived at ({:.0f}, {:.0f})", ta.x, ta.y);
+        Write(e);
+        TC_LOG_INFO("playerbot.v2", "[bridge] travel_arrived {} at map={} ({:.0f},{:.0f})", bot->GetName(), ta.map_id, ta.x, ta.y);
+    }
+}
+
 void DrainGreets(uint32 now_ms)
 {
     std::vector<Greet> list;
@@ -2431,6 +2753,8 @@ void RunPostAnswers(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
         PostAnswer const a = *it;
         it = g_post_answers.erase(it);
         if (g_post_answer_minute.size() >= cfg.answers_per_minute || now_ms - a.due_ms > 30000)
+            continue;
+        if (cfg.audience_gate && !HasRealChannelListener(a.team, a.channel_id, a.zone))
             continue;
         Player* pick = nullptr;
         uint32 seen = 0;
@@ -2621,6 +2945,9 @@ bool BotBridge::AskTalk(Player* bot, std::string const& scene, std::string const
 {
     if (!TalkOn() || !bot)
         return false;   // key 0: a single line nobody waits for (a greeting)
+    auto const& cfg = Services::Config().bridge();
+    if (cfg.audience_gate && !HasRealPlayerWithin(bot, cfg.talk_player_range))
+        return false;
     uint32 const now_ms = GameTime::GetGameTimeMS();
     while (!g_talk_minute.empty() && now_ms - g_talk_minute.front() >= 60000)
         g_talk_minute.pop_front();
@@ -2783,6 +3110,12 @@ uint64 BotBridge::ReportChat(Player* bot, Player* sender, std::string const& cha
     }
     e.fields.emplace_back("from", sender->GetName());
     e.fields.emplace_back("locale", ClientLocale(sender));
+    if (sender != bot)
+    {
+        e.fields.emplace_back("speaker_zone", AreaName(sender->GetZoneId()));
+        e.fields.emplace_back("speaker_area", AreaName(sender->GetAreaId()));
+        e.numbers.emplace_back("speaker_dist", sender->GetMap() == bot->GetMap() ? int64(bot->GetDistance(sender)) : -1);
+    }
     e.numbers.emplace_back("from_is_bot", Services::Registry().has(sender->GetGUID().GetCounter()) ? 1 : 0);
     e.fields.emplace_back("text", text.size() > 500 ? text.substr(0, 500) : text);
     if (Services::Config().bridge().prompt_in_chat && !prompt.empty())
@@ -2930,6 +3263,16 @@ void BotBridge::NoteDeath(Player* bot, std::string const& killer)
     QueueReport(std::move(r));
 }
 
+void BotBridge::NotifyTravelArrived(BotId bot, uint32 map_id, float x, float y)
+{
+    if (!bot || !Enabled())
+        return;
+    std::lock_guard<std::mutex> lk(g_moment_mtx);
+    if (g_travel_arrived.size() >= 32)
+        return;
+    g_travel_arrived.push_back(TravelArrived{ bot, map_id, x, y });
+}
+
 void BotBridge::Update(uint32 now_ms)
 {
     auto const& cfg = Services::Config().bridge();
@@ -2969,6 +3312,7 @@ void BotBridge::Update(uint32 now_ms)
     DrainMoments(cfg, now_ms);
     DrainPosts(cfg, now_ms);
     DrainGreets(now_ms);
+    DrainTravelArrived();
     DrainSaid(now_ms);
     RunPostAnswers(cfg, now_ms);
     if (g_moments_on && int32(now_ms - g_next_speak_ms) >= 0)

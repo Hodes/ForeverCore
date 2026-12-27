@@ -2108,6 +2108,20 @@ Playerbot.Bridge.Moments            = 1
 Playerbot.Bridge.MomentsPerMinute   = 6
 Playerbot.Bridge.Talk               = 1
 Playerbot.Bridge.AnswersPerMinute   = 2
+Playerbot.Bridge.AudienceGate       = 1
+Playerbot.Bridge.TalkPlayerRange    = 35.0
+Playerbot.Bridge.GuildChat          = 1
+Playerbot.Bridge.ChannelReplies     = 1
+Playerbot.Bridge.DelegateRefusal    = 1
+Playerbot.Bridge.OpenWorldFreeParty = 1
+#   AudienceGate     1 = emit world-bot /say talk and General/Trade posts only when a real player can read them.
+#   TalkPlayerRange  yards: real player distance required for world-bot /say talk events (default 35).
+#   GuildChat        1 = route human guild chat lines to the bridge while a program answers.
+#   ChannelReplies   1 = route unanswered human General/Trade/LFG lines to the bridge while a program answers.
+#   DelegateRefusal  1 = let the external bridge explain refused actions (action_result ok=0) instead of hardcoded English.
+#   OpenWorldFreeParty 1 = grouped bots outside dungeons/raids/BGs start in FreeOpenWorld party mode.
+#   Playerbot.World.OnePerAccount = 1 keeps at most one active character per bot account online at once.
+Playerbot.World.OnePerAccount       = 0
 
 # Bot bridge actions (off by default; needs Playerbot.Bridge.Enable = 1): a reply line may also carry ONE action, which the bot
 # does after the server has checked it. Only these words exist, each something a player can already order a bot to do:

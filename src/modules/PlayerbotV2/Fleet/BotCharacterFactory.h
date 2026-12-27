@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 class WorldSession;
@@ -31,6 +32,7 @@ public:
         std::string reason;     // populated when ok == false
         ObjectGuid  guid;       // populated when ok == true
         bool        poolExhausted = false;   // ok == false because no bot-pool account slot could be had
+        uint32      accountId = 0;           // pool account id assigned when ok == true
     };
 
     // Create a bot character on a pool account (NOT ownerSession's account).
@@ -73,6 +75,8 @@ public:
         // commit failed. The caller logs the bot in from here, never before (a login racing the asynchronous INSERT
         // loads no row). Unset: the old fire-and-forget commit.
         std::function<void(bool committed)> onCommitted;
+        // Optional set of pool account IDs to skip when acquiring a slot (Playerbot.World.OnePerAccount = 1).
+        std::unordered_set<uint32> const* avoidAccounts = nullptr;
     };
 
     static Result Create(

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Playerbot::V2 {
 
@@ -36,12 +37,13 @@ public:
     // counts into the in-memory cache. Call once at Services::Init.
     void LoadFromDb();
 
-    // Find an existing pool account with < MAX_CHARS_PER_ACCOUNT bot chars,
-    // or create a new pool account. Returns 0 on failure (account creation
-    // refused, name collision exhaustion, DB error). On success the caller
-    // is expected to immediately add a character to that account; bump the
-    // local cache by calling note_character_added(accountId).
-    uint32 AcquireSlot();
+    // Find an existing pool account with < MAX_CHARS_PER_ACCOUNT bot chars
+    // (skipping any account in `avoid_accounts` when provided), or create a
+    // new pool account. Returns 0 on failure (account creation refused, name
+    // collision exhaustion, DB error). On success the caller is expected to
+    // immediately add a character to that account; bump the local cache by
+    // calling note_character_added(accountId).
+    uint32 AcquireSlot(std::unordered_set<uint32> const* avoid_accounts = nullptr);
 
     // Increment in-memory char count for accountId. Called by
     // BotCharacterFactory after a successful SaveToDB. Idempotent on

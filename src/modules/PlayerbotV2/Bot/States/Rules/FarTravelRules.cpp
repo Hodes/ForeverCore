@@ -128,10 +128,50 @@ bool FarSameMapTravelGate(BotSnapshotView const& s, BotAI& ai,
 }
 
 bool FarSameMapTravelFire(BotSnapshotView const& s, BotAI& ai,
-                          GroupSnapshotView const&,
+                          GroupSnapshotView const& g,
                           BotIntentEmitter& emit, uint32 now_ms)
 {
     float bx, by, bz; s.position(bx, by, bz);
+    if (ai.effective_party_mode(s) == BotAI::PartyMode::FreeOpenWorld && ai.manual_travel().set && !ai.travel_wait_bypassed() &&
+        g.exists() && g.members())
+    {
+        float human_dist = 1e9f;
+        for (auto const& m : *g.members())
+        {
+            if (m.is_bot || !m.online || !m.is_alive || m.map_id != s.map_id()) continue;
+            float const hdx = m.x - bx, hdy = m.y - by;
+            human_dist = std::min(human_dist, std::sqrt(hdx * hdx + hdy * hdy));
+        }
+        if (human_dist < 250.0f && now_ms >= ai.friendly_wait_cooldown_until_ms())
+        {
+            uint32 const wait_since = ai.friendly_wait_since_ms();
+            if (wait_since == 0)
+            {
+                if (human_dist > 55.0f)
+                {
+                    ai.set_friendly_wait_since_ms(now_ms ? now_ms : 1u);
+                    emit.stop_movement(false);
+                    ai.set_last_rule_fired("idle:friendly_party_wait");
+                    return true;
+                }
+            }
+            else if (human_dist <= 38.0f)
+            {
+                ai.set_friendly_wait_since_ms(0);
+            }
+            else if (now_ms - wait_since >= 20000u)
+            {
+                ai.set_friendly_wait_since_ms(0);
+                ai.set_friendly_wait_cooldown_until_ms(now_ms + 45000u);
+            }
+            else
+            {
+                emit.stop_movement(false);
+                ai.set_last_rule_fired("idle:friendly_party_wait");
+                return true;
+            }
+        }
+    }
 
     // (A) Proactive flight: if the builder published a recommended taxi route for
     // a far same-map goal, fly it (walk to the FM, dismount, fly_to_node). Reuses

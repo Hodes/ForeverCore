@@ -1,4 +1,5 @@
-﻿#include "BotSnapshotBuilder.h"
+#include "BotSnapshotBuilder.h"
+#include "BotBridge.h"
 #include "Guide/GuideFollower.h"   // Polestar guide follower (Scoon's Polestar patch)
 #include "BotRegistry.h"
 #include "CreatureGroups.h"   // FormationMgr: a mob's formation and its assist flags
@@ -11371,6 +11372,7 @@ std::shared_ptr<BotSnapshot const> BotSnapshotBuilder::Build(Player* p, BotAI* b
             if (p->GetMapId() == mt.map_id && mdx * mdx + mdy * mdy < 50.0f * 50.0f)
             {
                 mt_ai->clear_manual_travel();
+                BotBridge::NotifyTravelArrived(p->GetGUID().GetCounter(), mt.map_id, mt.x, mt.y);
                 TC_LOG_INFO("playerbot.v2",
                     "[manual_travel] {} ARRIVED at goal map={} ({:.0f},{:.0f})",
                     p->GetName(), mt.map_id, mt.x, mt.y);

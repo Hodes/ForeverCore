@@ -96,6 +96,9 @@ public:
     // the program wrote. `set_piece`: an old-realm joke (Chuck Norris, Mankrik's wife) the answer plays along with. No-op with Talk off.
     static void NotePosted(BotId bot, uint8 channel_id, std::string text, uint32 answer_pct, bool set_piece);
 
+    // Any thread (BotSnapshotBuilder on arrival <50y): notifies the external bridge that a manual_travel goal finished.
+    static void NotifyTravelArrived(BotId bot, uint32 map_id, float x, float y);
+
     // World thread, from Module::OnWorldUpdate: writes queued events, reads new reply lines, status every 10 s.
     static void Update(uint32 now_ms);
 

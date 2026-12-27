@@ -4277,7 +4277,9 @@ bool BotPopulationManager::LoginExisting(uint64 char_guid_low, bool alliance)
     return false;
 }
 
-uint64 BotPopulationManager::SpawnNew(uint8 level, bool alliance, uint8 race_hint, bool own_budget)
+uint64 BotPopulationManager::SpawnNew(uint8 level, bool alliance, uint8 race_hint, bool own_budget,
+                                      std::unordered_set<uint32> const* avoid_accounts,
+                                      uint32* out_account_id)
 {
     uint32& budget = alliance ? spawn_budget_alli_ : spawn_budget_horde_;
     if (!budget) return 0;
@@ -4366,13 +4368,17 @@ uint64 BotPopulationManager::SpawnNew(uint8 level, bool alliance, uint8 race_hin
         return 0;
     }
 
+    BotCharacterFactory::CreateOptions opts;
+    opts.avoidAccounts = avoid_accounts;
     auto created = BotCharacterFactory::Create(/*ownerSession=*/nullptr,
-        pick.name, pick.race, pick.cls, pick.gender, pick.surname);
+        pick.name, pick.race, pick.cls, pick.gender, pick.surname, opts);
     if (!created.ok)
     {
         note_fail(created.reason);
         return 0;
     }
+    if (out_account_id)
+        *out_account_id = created.accountId;
 
     --budget;
 
@@ -4591,14 +4597,16 @@ bool BotPopulationManager::WorldSpawnerPending(uint64 guid_low) const { return w
 
 bool BotPopulationManager::IsWorldPlaced(BotId id) const { return world_spawner_ && world_spawner_->IsPlaced(uint64(id)); }
 
-uint64 BotPopulationManager::SpawnAmbientBot(uint8 level, bool alliance, uint8 race)
+uint64 BotPopulationManager::SpawnAmbientBot(uint8 level, bool alliance, uint8 race,
+                                             std::unordered_set<uint32> const* avoid_accounts,
+                                             uint32* out_account_id)
 {
     // SpawnNew spends a per-cycle budget that only the reconcile refills; give it exactly one unit and restore the
     // counter afterwards, so the world spawner never eats (or leaks into) the shaper's own budget.
     uint32& budget = alliance ? spawn_budget_alli_ : spawn_budget_horde_;
     uint32 const saved = budget;
     budget = 1;
-    uint64 const guid = SpawnNew(level, alliance, race, /*own_budget*/ true);
+    uint64 const guid = SpawnNew(level, alliance, race, /*own_budget*/ true, avoid_accounts, out_account_id);
     budget = saved;
     return guid;
 }

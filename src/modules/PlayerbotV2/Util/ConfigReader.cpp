@@ -318,6 +318,12 @@ void ConfigReader::apply_from_loaded_config()
         b.moments_per_minute = num("Playerbot.Bridge.MomentsPerMinute", 6, 0, 120);
         b.answers_per_minute = num("Playerbot.Bridge.AnswersPerMinute", 2, 0, 60);
         b.talk               = c.GetBoolDefault("Playerbot.Bridge.Talk", true, true);
+        b.audience_gate      = c.GetBoolDefault("Playerbot.Bridge.AudienceGate", true, true);
+        b.talk_player_range  = std::clamp(float(c.GetFloatDefault("Playerbot.Bridge.TalkPlayerRange", 35.0f, true)), 5.0f, 200.0f);
+        b.guild_chat         = c.GetBoolDefault("Playerbot.Bridge.GuildChat", true, true);
+        b.channel_replies    = c.GetBoolDefault("Playerbot.Bridge.ChannelReplies", true, true);
+        b.delegate_refusal   = c.GetBoolDefault("Playerbot.Bridge.DelegateRefusal", true, true);
+        b.open_world_free_party = c.GetBoolDefault("Playerbot.Bridge.OpenWorldFreeParty", true, true);
         b.actions                = c.GetBoolDefault("Playerbot.Bridge.Actions.Enable", false, true);
         b.actions_owned_bots     = c.GetBoolDefault("Playerbot.Bridge.Actions.OwnedBots", false, true);
         b.actions_allowed        = c.GetStringDefault("Playerbot.Bridge.Actions.Allowed", "all", true);

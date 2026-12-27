@@ -858,7 +858,7 @@ bool QuestPursueGoalGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView 
     float bx, by, bz; s.position(bx, by, bz);
     // World bots: an objective outside the population bubble would walk the bot out of it and get it logged out
     // as an orphan. Take another quest for a while (the group's own bots follow their owner and are not leashed).
-    if (!g.exists() && ::Playerbot::V2::Fleet::WorldLeash::Blocks(poi.map_id, poi.x, poi.y))
+    if (!g.exists() && !ai.manual_travel().set && ::Playerbot::V2::Fleet::WorldLeash::Blocks(poi.map_id, poi.x, poi.y))
     {
         ai.blacklist_current_objective(s.published_at_ms() + 10u * 60u * 1000u);
         ai.set_last_rule_fired("idle:pursue_quest_goal_leash");
@@ -886,13 +886,55 @@ bool QuestPursueGoalGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView 
     return d2 > (80.0f * 80.0f) && d2 <= (2500.0f * 2500.0f);
 }
 
-bool QuestPursueGoalFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&,BotIntentEmitter& emit, uint32 now_ms)
+bool QuestPursueGoalFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const& g, BotIntentEmitter& emit, uint32 now_ms)
 {
     auto const& poi = s.current_objective_poi();
     float bx, by, bz; s.position(bx, by, bz);
     const float dx = poi.x - bx, dy = poi.y - by;
     const float dist = std::sqrt(dx * dx + dy * dy);
     if (dist < 1.0f) return false;
+    // Friendly party wait (OpenWorldFreeParty): if leading a manual_travel walk with a human in party
+    // who fell 55-250y behind, pause briefly (up to 20s, then 45s cooldown) so they can catch up.
+    if (ai.effective_party_mode(s) == BotAI::PartyMode::FreeOpenWorld && ai.manual_travel().set && !ai.travel_wait_bypassed() &&
+        g.exists() && g.members())
+    {
+        float human_dist = 1e9f;
+        for (auto const& m : *g.members())
+        {
+            if (m.is_bot || !m.online || !m.is_alive || m.map_id != s.map_id()) continue;
+            float const hdx = m.x - bx, hdy = m.y - by;
+            human_dist = std::min(human_dist, std::sqrt(hdx * hdx + hdy * hdy));
+        }
+        if (human_dist < 250.0f && now_ms >= ai.friendly_wait_cooldown_until_ms())
+        {
+            uint32 const wait_since = ai.friendly_wait_since_ms();
+            if (wait_since == 0)
+            {
+                if (human_dist > 55.0f)
+                {
+                    ai.set_friendly_wait_since_ms(now_ms ? now_ms : 1u);
+                    emit.stop_movement(false);
+                    ai.set_last_rule_fired("idle:friendly_party_wait");
+                    return true;
+                }
+            }
+            else if (human_dist <= 38.0f)
+            {
+                ai.set_friendly_wait_since_ms(0);
+            }
+            else if (now_ms - wait_since >= 20000u)
+            {
+                ai.set_friendly_wait_since_ms(0);
+                ai.set_friendly_wait_cooldown_until_ms(now_ms + 45000u);
+            }
+            else
+            {
+                emit.stop_movement(false);
+                ai.set_last_rule_fired("idle:friendly_party_wait");
+                return true;
+            }
+        }
+    }
     // Moving all the while, never closer (Bot/IdleWatch.h GoalProgress): the goal cannot be walked to from here. Give the objective up
     // for 10 minutes so the picker takes another, the answer the idle watch gives a bot that stands still before a goal it cannot close.
     {

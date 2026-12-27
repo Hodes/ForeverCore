@@ -461,6 +461,12 @@ public:
         uint32      moments_per_minute = 6;      // at most this many moment events a minute for the whole server
         uint32      answers_per_minute = 2;      // at most this many bot answers to channel posts a minute, realm-wide
         bool        talk               = true;   // world bots' gathering talk (bot to bot) comes from the program too
+        bool        audience_gate      = true;   // require a real player in earshot / channel before emitting talk or channel posts
+        float       talk_player_range  = 35.0f;  // yards: real player distance required for world bot /say talk events
+        bool        guild_chat         = true;   // route human guild chat lines to the bridge while a program answers
+        bool        channel_replies    = true;   // route unanswered human General/Trade/LFG lines to the bridge
+        bool        delegate_refusal   = true;   // suppress C++ English refusal line and let the bridge explain action_result ok=0
+        bool        open_world_free_party = true; // bots in a human's party default to FreeOpenWorld outside instances
         // Playerbot.Bridge.Actions.*: a reply may also carry one action from a fixed list ("do"). Off by default.
         bool        actions                = false;
         bool        actions_owned_bots     = false;
