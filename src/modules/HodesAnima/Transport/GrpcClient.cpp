@@ -1,5 +1,6 @@
 #include "Transport/GrpcClient.h"
 #include "Transport/GrpcBridgeABI.h"
+#include "State/SoulCache.h"
 
 #include "Config.h"
 #include "Log.h"
@@ -64,11 +65,11 @@ HodesGrpcConfigC ToCConfig(TransportConfig const& cfg)
 
 #ifdef HODES_ANIMA_WITH_GRPC
 
-using FnStart = void (*)(HodesGrpcConfigC const*, HodesGrpcLogFn);
+using FnStart = void (*)(HodesGrpcConfigC const*, HodesGrpcLogFn, HodesGrpcSnapshotFn, HodesGrpcConnectedFn);
 using FnShutdown = void (*)();
 using FnIsConnected = int32_t (*)();
 using FnGetStats = void (*)(HodesGrpcStatsC*);
-using FnNotifySession = void (*)(uint64_t, uint32_t, int32_t, char const*, int32_t);
+using FnNotifySession = void (*)(uint64_t, uint32_t, int32_t, char const*, char const*, int32_t);
 using FnProbeSnapshot = int32_t (*)(HodesGrpcConfigC const*, uint64_t, char const*, char*, uint32_t);
 
 struct PluginApi
@@ -98,6 +99,61 @@ void LogBridgeCallback(int32_t level, char const* msg)
         TC_LOG_WARN("server.loading", "{}", msg);
     else
         TC_LOG_INFO("server.loading", "{}", msg);
+}
+
+void SnapshotBridgeCallback(HodesSoulSnapshotC const* c)
+{
+    if (!c)
+        return;
+    State::SoulSnapshotData snap;
+    snap.server_adapter = c->server_adapter;
+    snap.realm_id = c->realm_id;
+    snap.character_guid = c->character_guid;
+    snap.session_id = c->session_id;
+    snap.soul_id = c->soul_id;
+    snap.archetype = c->archetype;
+    snap.sociability = c->sociability;
+    snap.helpfulness = c->helpfulness;
+    snap.patience = c->patience;
+    snap.humor = c->humor;
+    snap.curiosity = c->curiosity;
+    snap.revision = c->revision;
+    snap.binding_revision = c->binding_revision;
+    snap.ttl_ms = c->ttl_ms;
+    snap.party_mode = c->party_mode;
+    snap.current_activity = c->current_activity;
+    snap.relationships.reserve(c->relationships_count);
+    for (uint32_t i = 0; i < c->relationships_count && i < HODES_GRPC_MAX_RELATIONS; ++i)
+    {
+        State::SoulRelationshipData r;
+        r.player_name = c->relationships[i].player_name;
+        r.affinity_score = c->relationships[i].affinity_score;
+        r.familiarity = c->relationships[i].familiarity;
+        r.interactions_count = c->relationships[i].interactions_count;
+        snap.relationships.push_back(std::move(r));
+    }
+    snap.goals.reserve(c->goals_count);
+    for (uint32_t i = 0; i < c->goals_count && i < HODES_GRPC_MAX_GOALS; ++i)
+    {
+        State::SoulGoalData g;
+        g.goal_type = c->goals[i].goal_type;
+        g.title = c->goals[i].title;
+        g.target_place = c->goals[i].target_place;
+        g.status = c->goals[i].status;
+        snap.goals.push_back(std::move(g));
+    }
+    State::SoulCache::Upsert(snap);
+}
+
+void ConnectedBridgeCallback()
+{
+    if (!g_api.loaded || !g_api.notify_session)
+        return;
+    // Reconcile active sessions after gRPC reconnect so SoulCache stays fresh.
+    auto const sessions = State::SoulCache::ListActiveSessions();
+    for (auto const& s : sessions)
+        g_api.notify_session(s.character_guid, s.account_id, s.is_pool_account ? 1 : 0,
+                             s.bot_name.c_str(), s.session_id.c_str(), 1);
 }
 
 bool EnsurePluginLoaded()
@@ -179,7 +235,7 @@ void Start()
     if (!EnsurePluginLoaded())
         return;
     HodesGrpcConfigC const c_cfg = ToCConfig(cfg);
-    g_api.start(&c_cfg, &LogBridgeCallback);
+    g_api.start(&c_cfg, &LogBridgeCallback, &SnapshotBridgeCallback, &ConnectedBridgeCallback);
 #endif
 }
 
@@ -248,13 +304,39 @@ GrpcStats GetStats()
 void NotifySessionLifecycle(uint64 bot_guid, uint32 account_id, bool is_pool_account,
                             char const* bot_name, bool opened)
 {
+    std::string adapter;
+    uint32 realm_id = 1u;
+    {
+        std::lock_guard<std::mutex> lk(g_cfg_mtx);
+        adapter = g_cfg.server_adapter;
+        realm_id = g_cfg.realm_id;
+    }
+
+    std::string sid;
+    if (opened)
+        sid = State::SoulCache::OpenSession(adapter, realm_id, bot_guid, account_id, is_pool_account, bot_name ? bot_name : "");
+    else
+        sid = State::SoulCache::CloseSession(adapter, realm_id, bot_guid);
+
 #ifdef HODES_ANIMA_WITH_GRPC
     if (!g_api.loaded || !g_api.notify_session)
         return;
-    g_api.notify_session(bot_guid, account_id, is_pool_account ? 1 : 0, bot_name, opened ? 1 : 0);
+    g_api.notify_session(bot_guid, account_id, is_pool_account ? 1 : 0, bot_name, sid.c_str(), opened ? 1 : 0);
 #else
-    (void)bot_guid; (void)account_id; (void)is_pool_account; (void)bot_name; (void)opened;
+    (void)sid;
 #endif
+}
+
+std::string GetServerAdapter()
+{
+    std::lock_guard<std::mutex> lk(g_cfg_mtx);
+    return g_cfg.server_adapter;
+}
+
+uint32 GetRealmId()
+{
+    std::lock_guard<std::mutex> lk(g_cfg_mtx);
+    return g_cfg.realm_id;
 }
 
 bool SendProbeSnapshot(uint64 bot_guid, std::string const& bot_name, std::string& out_summary)

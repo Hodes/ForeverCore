@@ -31,6 +31,8 @@ void Start();
 void Shutdown();
 bool IsConnected();
 GrpcStats GetStats();
+std::string GetServerAdapter();
+uint32 GetRealmId();
 
 void NotifySessionLifecycle(uint64 bot_guid, uint32 account_id, bool is_pool_account,
                             char const* bot_name, bool opened);

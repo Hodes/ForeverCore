@@ -1,5 +1,6 @@
 #include "Movement/HodesAnimaMovement.h"
 #include "Runtime/AnimaPythonRuntime.h"
+#include "State/SoulCache.h"
 #include "Transport/GrpcClient.h"
 
 #include "Chat.h"
@@ -79,6 +80,7 @@ public:
         Playerbot::AnimaHooks::RegisterSessionLifecycleHook(nullptr);
 #endif
         HodesAnima::Transport::Shutdown();
+        HodesAnima::State::SoulCache::ClearAll();
         HodesAnima::Runtime::Shutdown();
     }
 };
@@ -177,6 +179,18 @@ public:
             gst.errors);
         if (!gst.last_error.empty())
             handler->PSendSysMessage("[HodesAnima][gRPC] last_error: {}", gst.last_error);
+
+        auto const sst = HodesAnima::State::SoulCache::GetStats();
+        handler->PSendSysMessage(
+            "[HodesAnima][SoulCache] entries={} sessions={} hits={} misses={} exp={} upserts={} stale_rej={} inv={}",
+            sst.entries,
+            sst.active_sessions,
+            sst.hits,
+            sst.misses,
+            sst.expired,
+            sst.upserts,
+            sst.stale_rejected,
+            sst.invalidations);
         return true;
     }
 

@@ -39,6 +39,8 @@ struct PluginConfig
 std::mutex g_cfg_mtx;
 PluginConfig g_cfg;
 HodesGrpcLogFn g_log_fn = nullptr;
+HodesGrpcSnapshotFn g_snap_fn = nullptr;
+HodesGrpcConnectedFn g_connected_fn = nullptr;
 
 std::atomic<bool> g_connected{ false };
 std::atomic<bool> g_started{ false };
@@ -213,6 +215,8 @@ void RunWorker()
                             << ", proto=v" << reply.welcome().protocol_major()
                             << "." << reply.welcome().protocol_minor() << ")";
                         EmitLog(0, oss.str());
+                        if (g_connected_fn)
+                            g_connected_fn();
                     }
                     else
                     {
@@ -246,6 +250,48 @@ void RunWorker()
                             g_acks.fetch_add(1, std::memory_order_relaxed);
                         else if (env.has_heartbeat())
                             g_heartbeats_ok.fetch_add(1, std::memory_order_relaxed);
+                        else if (env.has_soul_snapshot() && g_snap_fn)
+                        {
+                            auto const& ss = env.soul_snapshot();
+                            HodesSoulSnapshotC c_snap{};
+                            CopyStr(c_snap.server_adapter, sizeof(c_snap.server_adapter), ss.identity().server_adapter());
+                            c_snap.realm_id = ss.identity().realm_id();
+                            c_snap.character_guid = ss.identity().character_guid();
+                            CopyStr(c_snap.session_id, sizeof(c_snap.session_id), ss.identity().session_id());
+                            CopyStr(c_snap.soul_id, sizeof(c_snap.soul_id), ss.soul_id());
+                            CopyStr(c_snap.archetype, sizeof(c_snap.archetype), ss.archetype());
+                            c_snap.sociability = ss.sociability();
+                            c_snap.helpfulness = ss.helpfulness();
+                            c_snap.patience = ss.patience();
+                            c_snap.humor = ss.humor();
+                            c_snap.curiosity = ss.curiosity();
+                            c_snap.revision = ss.revision();
+                            c_snap.binding_revision = ss.binding_revision();
+                            c_snap.ttl_ms = ss.ttl_ms();
+                            CopyStr(c_snap.party_mode, sizeof(c_snap.party_mode), ss.party_mode());
+                            CopyStr(c_snap.current_activity, sizeof(c_snap.current_activity), ss.current_activity());
+                            uint32_t const nrel = std::min<uint32_t>(uint32_t(ss.relationships_size()), HODES_GRPC_MAX_RELATIONS);
+                            c_snap.relationships_count = nrel;
+                            for (uint32_t i = 0; i < nrel; ++i)
+                            {
+                                auto const& r = ss.relationships(int(i));
+                                CopyStr(c_snap.relationships[i].player_name, sizeof(c_snap.relationships[i].player_name), r.player_name());
+                                c_snap.relationships[i].affinity_score = r.affinity_score();
+                                CopyStr(c_snap.relationships[i].familiarity, sizeof(c_snap.relationships[i].familiarity), r.familiarity());
+                                c_snap.relationships[i].interactions_count = r.interactions_count();
+                            }
+                            uint32_t const ngoal = std::min<uint32_t>(uint32_t(ss.goals_size()), HODES_GRPC_MAX_GOALS);
+                            c_snap.goals_count = ngoal;
+                            for (uint32_t i = 0; i < ngoal; ++i)
+                            {
+                                auto const& g = ss.goals(int(i));
+                                CopyStr(c_snap.goals[i].goal_type, sizeof(c_snap.goals[i].goal_type), g.goal_type());
+                                CopyStr(c_snap.goals[i].title, sizeof(c_snap.goals[i].title), g.title());
+                                CopyStr(c_snap.goals[i].target_place, sizeof(c_snap.goals[i].target_place), g.target_place());
+                                CopyStr(c_snap.goals[i].status, sizeof(c_snap.goals[i].status), g.status());
+                            }
+                            g_snap_fn(&c_snap);
+                        }
                         else if (env.has_error())
                         {
                             g_errors.fetch_add(1, std::memory_order_relaxed);
@@ -345,11 +391,14 @@ void RunWorker()
 
 } // namespace
 
-HODES_API void hodes_grpc_start(HodesGrpcConfigC const* cfg, HodesGrpcLogFn log_fn)
+HODES_API void hodes_grpc_start(HodesGrpcConfigC const* cfg, HodesGrpcLogFn log_fn,
+                                HodesGrpcSnapshotFn snap_fn, HodesGrpcConnectedFn connected_fn)
 {
     try
     {
         g_log_fn = log_fn;
+        g_snap_fn = snap_fn;
+        g_connected_fn = connected_fn;
         {
             std::lock_guard<std::mutex> lk(g_cfg_mtx);
             g_cfg = FromC(cfg);
@@ -432,7 +481,7 @@ HODES_API void hodes_grpc_get_stats(HodesGrpcStatsC* out)
 
 HODES_API void hodes_grpc_notify_session(uint64_t bot_guid, uint32_t account_id,
                                          int32_t is_pool_account, char const* bot_name,
-                                         int32_t opened)
+                                         char const* session_id, int32_t opened)
 {
     try
     {
@@ -464,6 +513,8 @@ HODES_API void hodes_grpc_notify_session(uint64_t bot_guid, uint32_t account_id,
             ? hodes::anima::v1::ACCOUNT_KIND_POOL
             : (account_id > 0 ? hodes::anima::v1::ACCOUNT_KIND_HUMAN : hodes::anima::v1::ACCOUNT_KIND_UNKNOWN));
         id->set_character_name(bot_name ? bot_name : "");
+        if (session_id && session_id[0] != '\0')
+            id->set_session_id(session_id);
 
         if (opened)
             env.mutable_session_opened();

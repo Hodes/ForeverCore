@@ -9,6 +9,7 @@ endif()
 add_library(hodes-anima STATIC
   Movement/HodesAnimaMovement.cpp
   Runtime/AnimaPythonRuntime.cpp
+  State/SoulCache.cpp
   Transport/GrpcClient.cpp
   HodesAnimaScripts.cpp
 )

@@ -1,4 +1,6 @@
 #include "Runtime/AnimaPythonRuntime.h"
+#include "State/SoulCache.h"
+#include "Transport/GrpcClient.h"
 
 #include "Config.h"
 #include "Log.h"
@@ -23,6 +25,55 @@
 #include <pybind11/embed.h>
 #include <pybind11/stl.h>
 namespace py = pybind11;
+
+namespace {
+py::object BuildSoulDict(uint64 bot_guid)
+{
+    if (bot_guid == 0)
+        return py::none();
+    auto snap = HodesAnima::State::SoulCache::Get(
+        HodesAnima::Transport::GetServerAdapter(),
+        HodesAnima::Transport::GetRealmId(),
+        bot_guid);
+    if (!snap)
+        return py::none();
+
+    py::list rels;
+    for (auto const& r : snap->relationships)
+    {
+        py::dict d;
+        d["player_name"] = r.player_name;
+        d["affinity_score"] = r.affinity_score;
+        d["familiarity"] = r.familiarity;
+        d["interactions_count"] = r.interactions_count;
+        rels.append(std::move(d));
+    }
+
+    py::list goals;
+    for (auto const& g : snap->goals)
+    {
+        py::dict d;
+        d["goal_type"] = g.goal_type;
+        d["title"] = g.title;
+        d["target_place"] = g.target_place;
+        d["status"] = g.status;
+        goals.append(std::move(d));
+    }
+
+    py::dict soul;
+    soul["soul_id"] = snap->soul_id;
+    soul["archetype"] = snap->archetype;
+    soul["sociability"] = snap->sociability;
+    soul["helpfulness"] = snap->helpfulness;
+    soul["patience"] = snap->patience;
+    soul["humor"] = snap->humor;
+    soul["curiosity"] = snap->curiosity;
+    soul["revision"] = snap->revision;
+    soul["relationships"] = std::move(rels);
+    soul["goals"] = std::move(goals);
+    return soul;
+}
+} // namespace
 #endif
 
 namespace HodesAnima::Runtime {
@@ -430,7 +481,7 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
 
                         py::dict payload;
                         payload["bot"] = std::move(bot);
-                        payload["soul"] = py::none();
+                        payload["soul"] = BuildSoulDict(item.bot_guid);
                         payload["base_jump_rate"] = item.base_rate;
 
                         py::dict res = host.attr("evaluate_movement_policy")(std::move(payload)).cast<py::dict>();
@@ -491,7 +542,7 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
 
                         py::dict payload;
                         payload["bot"] = std::move(bot);
-                        payload["soul"] = py::none();
+                        payload["soul"] = BuildSoulDict(q.bot_guid);
                         payload["rule_name"] = q.rule_name;
                         payload["victim_guid"] = q.victim_guid;
                         payload["victim_distance_yd"] = q.victim_distance_yd;
@@ -537,7 +588,7 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
 
                     py::dict payload;
                     payload["bot"] = std::move(bot);
-                    payload["soul"] = py::none();
+                    payload["soul"] = BuildSoulDict(ev.bot_guid);
                     payload["channel"] = ev.channel;
                     payload["sender_name"] = ev.sender_name;
                     payload["text"] = ev.text;
@@ -976,7 +1027,7 @@ Playerbot::AnimaHooks::DecisionVerdict DecideSocial(Playerbot::AnimaHooks::Socia
 
         py::dict payload;
         payload["bot"] = std::move(bot);
-        payload["soul"] = py::none();
+        payload["soul"] = BuildSoulDict(ev.bot_guid);
         payload["channel"] = ev.channel;
         payload["sender_name"] = ev.sender_name;
         payload["text"] = ev.text;

@@ -6,6 +6,9 @@
 extern "C" {
 #endif
 
+#define HODES_GRPC_MAX_RELATIONS 16
+#define HODES_GRPC_MAX_GOALS 4
+
 typedef struct HodesGrpcConfigC
 {
     int32_t observe_only;
@@ -36,8 +39,50 @@ typedef struct HodesGrpcStatsC
     char last_error[256];
 } HodesGrpcStatsC;
 
+typedef struct HodesSoulRelationshipC
+{
+    char player_name[64];
+    int32_t affinity_score;
+    char familiarity[24];
+    uint32_t interactions_count;
+} HodesSoulRelationshipC;
+
+typedef struct HodesSoulGoalC
+{
+    char goal_type[24];
+    char title[128];
+    char target_place[80];
+    char status[24];
+} HodesSoulGoalC;
+
+typedef struct HodesSoulSnapshotC
+{
+    char server_adapter[32];
+    uint32_t realm_id;
+    uint64_t character_guid;
+    char session_id[64];
+    char soul_id[40];
+    char archetype[64];
+    int32_t sociability;
+    int32_t helpfulness;
+    int32_t patience;
+    int32_t humor;
+    int32_t curiosity;
+    uint64_t revision;
+    uint64_t binding_revision;
+    uint32_t ttl_ms;
+    char party_mode[24];
+    char current_activity[160];
+    uint32_t relationships_count;
+    HodesSoulRelationshipC relationships[HODES_GRPC_MAX_RELATIONS];
+    uint32_t goals_count;
+    HodesSoulGoalC goals[HODES_GRPC_MAX_GOALS];
+} HodesSoulSnapshotC;
+
 /* level: 0=info, 1=warn, 2=error */
 typedef void (*HodesGrpcLogFn)(int32_t level, char const* msg);
+typedef void (*HodesGrpcSnapshotFn)(HodesSoulSnapshotC const* snap);
+typedef void (*HodesGrpcConnectedFn)();
 
 #ifdef __cplusplus
 }
