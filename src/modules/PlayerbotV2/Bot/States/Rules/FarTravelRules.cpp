@@ -241,7 +241,9 @@ bool ManualTravelFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView con
         float const gap = std::hypot(poi.x - bx, poi.y - by);
         // A full path can route around the walls of an inn; short straight
         // chunks may land on a disconnected polygon on the wrong side.
-        if (ai.travel_wait_bypassed() && gap <= 250.f && !SameMapGoalNeedsBridge(s) && s.path_blocked_count() < 3)
+        // Independent of the friendly-wait bypass: a follow catch-up started
+        // inside a town got stuck chunk-walking against fences (live test).
+        if (gap <= 250.f && !SameMapGoalNeedsBridge(s) && s.path_blocked_count() < 3)
         {
             emit.move_to(poi.x, poi.y, poi.z, true);
             ai.set_last_rule_fired("idle:manual_travel");
