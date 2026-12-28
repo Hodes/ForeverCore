@@ -101,6 +101,29 @@ typedef void (*HodesGrpcLlmReplyFn)(char const* request_id, uint64_t character_g
                                     char const* choice, char const* reasoning, char const* say,
                                     int32_t ok, char const* error, char const* context_json);
 
+typedef struct HodesBotPlanC
+{
+    char plan_id[64];
+    uint64_t character_guid;
+    char bot_name[64];
+    char caller_name[64];
+    char caller_role[24];
+    char channel[24];
+    char summary[200];
+    char queue_mode[24];
+    int32_t depends_on_prev;
+    uint32_t queue_ttl_s;
+    uint32_t combat_pause_timeout_s;
+    int32_t report_on_fail;
+    int32_t report_on_timeout;
+    uint32_t reaction_jitter_ms;
+    char const* plan_json;
+} HodesBotPlanC;
+
+typedef void (*HodesGrpcBotPlanFn)(HodesBotPlanC const* plan);
+typedef void (*HodesGrpcPlanCancelFn)(uint64_t character_guid, char const* plan_id,
+                                      int32_t cancel_queue, char const* reason);
+
 #ifdef __cplusplus
 }
 #endif

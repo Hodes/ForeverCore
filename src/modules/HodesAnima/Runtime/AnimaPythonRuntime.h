@@ -43,6 +43,10 @@ struct RuntimeStats
     uint64 subscribed_hooks = 0;
     uint64 world_events = 0;
     uint64 effects_queued = 0;
+    uint64 plans_active = 0;
+    uint64 plans_completed = 0;
+    uint64 plans_failed = 0;
+    uint64 plans_cancelled = 0;
     uint32 p50_us = 0;
     uint32 p95_us = 0;
     uint32 p99_us = 0;
@@ -55,6 +59,29 @@ void Start();
 void Shutdown();
 bool IsRunning();
 RuntimeStats GetStats();
+
+struct BotPlanData
+{
+    std::string plan_id;
+    uint64 character_guid = 0;
+    std::string bot_name;
+    std::string caller_name;
+    std::string caller_role;
+    std::string channel;
+    std::string summary;
+    std::string queue_mode = "replace";
+    bool depends_on_prev = false;
+    uint32 queue_ttl_s = 300;
+    uint32 combat_pause_timeout_s = 90;
+    bool report_on_fail = true;
+    bool report_on_timeout = true;
+    uint32 reaction_jitter_ms = 0;
+    std::string plan_json;
+};
+
+void SubmitPlan(BotPlanData const& plan);
+void CancelPlan(uint64 bot_guid, std::string const& plan_id, bool cancel_queue, std::string const& reason);
+bool ControlPlan(std::string const& action, std::string const& bot_target, std::string& out_summary);
 
 bool RequestReload(std::string& out_summary);
 bool RunFixtureProbe(std::string& out_summary);

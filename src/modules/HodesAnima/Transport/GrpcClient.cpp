@@ -56,6 +56,9 @@ std::atomic<uint64> g_soul_mutations_sent{ 0 };
 std::atomic<uint64> g_domain_events_received{ 0 };
 std::atomic<uint64> g_llm_requests_sent{ 0 };
 std::atomic<uint64> g_llm_replies_received{ 0 };
+std::atomic<uint64> g_plans_received{ 0 };
+std::atomic<uint64> g_plan_cancels_received{ 0 };
+std::atomic<uint64> g_plan_reports_sent{ 0 };
 
 std::string ToLowerAscii(std::string s)
 {
@@ -117,8 +120,11 @@ using FnProbeSnapshot = int32_t (*)(HodesGrpcConfigC const*, uint64_t, char cons
 using FnSendBridgeEvent = int32_t (*)(uint64_t, char const*, char const*, char const*, int32_t);
 using FnSetDomainEventCb = void (*)(HodesGrpcDomainEventFn);
 using FnSetLlmReplyCb = void (*)(HodesGrpcLlmReplyFn);
+using FnSetBotPlanCb = void (*)(HodesGrpcBotPlanFn);
+using FnSetPlanCancelCb = void (*)(HodesGrpcPlanCancelFn);
 using FnSendSoulMutation = int32_t (*)(uint64_t, char const*, char const*, int32_t, char const*, float, char const*, char const*, char const*);
 using FnSendLlmRequest = int32_t (*)(char const*, uint64_t, char const*, char const*, char const*, char const*, char const*, char const*, char const*);
+using FnSendPlanStatus = int32_t (*)(char const*, uint64_t, char const*, char const*, char const*, char const*, uint32_t, char const*, char const*, char const*, int32_t);
 
 struct PluginApi
 {
@@ -132,8 +138,11 @@ struct PluginApi
     FnSendBridgeEvent send_bridge_event = nullptr;
     FnSetDomainEventCb set_domain_event_cb = nullptr;
     FnSetLlmReplyCb set_llm_reply_cb = nullptr;
+    FnSetBotPlanCb set_bot_plan_cb = nullptr;
+    FnSetPlanCancelCb set_plan_cancel_cb = nullptr;
     FnSendSoulMutation send_soul_mutation = nullptr;
     FnSendLlmRequest send_llm_request = nullptr;
+    FnSendPlanStatus send_plan_status = nullptr;
     bool loaded = false;
     bool load_attempted = false;
     std::string load_error;
@@ -275,6 +284,37 @@ void LlmReplyBridgeCallback(char const* request_id, uint64_t character_guid, cha
 #endif
 }
 
+void BotPlanBridgeCallback(HodesBotPlanC const* p)
+{
+    if (!p)
+        return;
+    g_plans_received.fetch_add(1, std::memory_order_relaxed);
+    Runtime::BotPlanData d;
+    d.plan_id = p->plan_id;
+    d.character_guid = p->character_guid;
+    d.bot_name = p->bot_name;
+    d.caller_name = p->caller_name;
+    d.caller_role = p->caller_role;
+    d.channel = p->channel;
+    d.summary = p->summary;
+    d.queue_mode = p->queue_mode;
+    d.depends_on_prev = (p->depends_on_prev != 0);
+    d.queue_ttl_s = p->queue_ttl_s;
+    d.combat_pause_timeout_s = p->combat_pause_timeout_s;
+    d.report_on_fail = (p->report_on_fail != 0);
+    d.report_on_timeout = (p->report_on_timeout != 0);
+    d.reaction_jitter_ms = p->reaction_jitter_ms;
+    d.plan_json = p->plan_json ? p->plan_json : "{}";
+    Runtime::SubmitPlan(d);
+}
+
+void PlanCancelBridgeCallback(uint64_t character_guid, char const* plan_id,
+                              int32_t cancel_queue, char const* reason)
+{
+    g_plan_cancels_received.fetch_add(1, std::memory_order_relaxed);
+    Runtime::CancelPlan(character_guid, plan_id ? plan_id : "", cancel_queue != 0, reason ? reason : "cancelled");
+}
+
 bool EnsurePluginLoaded()
 {
     std::lock_guard<std::mutex> lk(g_api_mtx);
@@ -306,8 +346,11 @@ bool EnsurePluginLoaded()
     g_api.send_bridge_event = reinterpret_cast<FnSendBridgeEvent>(sym("hodes_grpc_send_bridge_event"));
     g_api.set_domain_event_cb = reinterpret_cast<FnSetDomainEventCb>(sym("hodes_grpc_set_domain_event_callback"));
     g_api.set_llm_reply_cb = reinterpret_cast<FnSetLlmReplyCb>(sym("hodes_grpc_set_llm_reply_callback"));
+    g_api.set_bot_plan_cb = reinterpret_cast<FnSetBotPlanCb>(sym("hodes_grpc_set_bot_plan_callback"));
+    g_api.set_plan_cancel_cb = reinterpret_cast<FnSetPlanCancelCb>(sym("hodes_grpc_set_plan_cancel_callback"));
     g_api.send_soul_mutation = reinterpret_cast<FnSendSoulMutation>(sym("hodes_grpc_send_soul_mutation"));
     g_api.send_llm_request = reinterpret_cast<FnSendLlmRequest>(sym("hodes_grpc_send_llm_decision_request"));
+    g_api.send_plan_status = reinterpret_cast<FnSendPlanStatus>(sym("hodes_grpc_send_plan_status_report"));
 
     if (!g_api.start || !g_api.shutdown || !g_api.is_connected ||
         !g_api.get_stats || !g_api.notify_session || !g_api.probe_snapshot || !g_api.send_bridge_event)
@@ -382,6 +425,10 @@ void Start()
         g_api.set_domain_event_cb(&DomainEventBridgeCallback);
     if (g_api.set_llm_reply_cb)
         g_api.set_llm_reply_cb(&LlmReplyBridgeCallback);
+    if (g_api.set_bot_plan_cb)
+        g_api.set_bot_plan_cb(&BotPlanBridgeCallback);
+    if (g_api.set_plan_cancel_cb)
+        g_api.set_plan_cancel_cb(&PlanCancelBridgeCallback);
     HodesGrpcConfigC const c_cfg = ToCConfig(cfg);
     g_api.start(&c_cfg, &LogBridgeCallback, &SnapshotBridgeCallback, &ConnectedBridgeCallback, &ReplyBridgeCallback);
 #endif
@@ -429,6 +476,9 @@ GrpcStats GetStats()
     st.domain_events_received = g_domain_events_received.load(std::memory_order_relaxed);
     st.llm_requests_sent = g_llm_requests_sent.load(std::memory_order_relaxed);
     st.llm_replies_received = g_llm_replies_received.load(std::memory_order_relaxed);
+    st.plans_received = g_plans_received.load(std::memory_order_relaxed);
+    st.plan_cancels_received = g_plan_cancels_received.load(std::memory_order_relaxed);
+    st.plan_reports_sent = g_plan_reports_sent.load(std::memory_order_relaxed);
 #ifdef HODES_ANIMA_WITH_GRPC
     if (g_api.loaded && g_api.get_stats)
     {
@@ -533,6 +583,28 @@ bool SendLlmDecisionRequest(std::string const& request_id, uint64 bot_guid, std:
 #else
     (void)request_id; (void)bot_guid; (void)bot_name; (void)question;
     (void)reply_event; (void)memory_scope; (void)player_name; (void)choices_csv; (void)context_json;
+    return false;
+#endif
+}
+
+bool SendPlanStatusReport(std::string const& plan_id, uint64 bot_guid, std::string const& bot_name,
+                          std::string const& caller_name, std::string const& channel,
+                          std::string const& status, uint32 step_index, std::string const& step_op,
+                          std::string const& reason, std::string const& summary, bool report_to_player)
+{
+#ifdef HODES_ANIMA_WITH_GRPC
+    if (!g_api.loaded || !g_api.send_plan_status)
+        return false;
+    bool const ok = g_api.send_plan_status(
+        plan_id.c_str(), bot_guid, bot_name.c_str(), caller_name.c_str(),
+        channel.c_str(), status.c_str(), step_index, step_op.c_str(),
+        reason.c_str(), summary.c_str(), report_to_player ? 1 : 0) != 0;
+    if (ok)
+        g_plan_reports_sent.fetch_add(1, std::memory_order_relaxed);
+    return ok;
+#else
+    (void)plan_id; (void)bot_guid; (void)bot_name; (void)caller_name; (void)channel;
+    (void)status; (void)step_index; (void)step_op; (void)reason; (void)summary; (void)report_to_player;
     return false;
 #endif
 }

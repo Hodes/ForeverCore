@@ -21,7 +21,7 @@
 namespace {
 
 constexpr uint32_t kProtocolMajor = 1u;
-constexpr uint32_t kProtocolMinor = 2u;
+constexpr uint32_t kProtocolMinor = 3u;
 
 struct PluginConfig
 {
@@ -44,6 +44,8 @@ HodesGrpcConnectedFn g_connected_fn = nullptr;
 HodesGrpcReplyFn g_reply_fn = nullptr;
 HodesGrpcDomainEventFn g_domain_event_fn = nullptr;
 HodesGrpcLlmReplyFn g_llm_reply_fn = nullptr;
+HodesGrpcBotPlanFn g_bot_plan_fn = nullptr;
+HodesGrpcPlanCancelFn g_plan_cancel_fn = nullptr;
 
 std::atomic<bool> g_connected{ false };
 std::atomic<bool> g_server_observe_only{ true };
@@ -320,6 +322,33 @@ void RunWorker()
                             g_llm_reply_fn(lr.request_id().c_str(), lr.character_guid(), lr.reply_event().c_str(),
                                            lr.choice().c_str(), lr.reasoning().c_str(), lr.say().c_str(),
                                            lr.ok() ? 1 : 0, lr.error().c_str(), lr.context_json().c_str());
+                        }
+                        else if (env.has_bot_plan() && g_bot_plan_fn)
+                        {
+                            auto const& bp = env.bot_plan();
+                            HodesBotPlanC c_plan{};
+                            CopyStr(c_plan.plan_id, sizeof(c_plan.plan_id), bp.plan_id());
+                            c_plan.character_guid = bp.character_guid();
+                            CopyStr(c_plan.bot_name, sizeof(c_plan.bot_name), bp.bot_name());
+                            CopyStr(c_plan.caller_name, sizeof(c_plan.caller_name), bp.caller_name());
+                            CopyStr(c_plan.caller_role, sizeof(c_plan.caller_role), bp.caller_role());
+                            CopyStr(c_plan.channel, sizeof(c_plan.channel), bp.channel());
+                            CopyStr(c_plan.summary, sizeof(c_plan.summary), bp.summary());
+                            CopyStr(c_plan.queue_mode, sizeof(c_plan.queue_mode), bp.queue_mode());
+                            c_plan.depends_on_prev = bp.depends_on_prev() ? 1 : 0;
+                            c_plan.queue_ttl_s = bp.queue_ttl_s();
+                            c_plan.combat_pause_timeout_s = bp.combat_pause_timeout_s();
+                            c_plan.report_on_fail = bp.report_on_fail() ? 1 : 0;
+                            c_plan.report_on_timeout = bp.report_on_timeout() ? 1 : 0;
+                            c_plan.reaction_jitter_ms = bp.reaction_jitter_ms();
+                            c_plan.plan_json = bp.plan_json().c_str();
+                            g_bot_plan_fn(&c_plan);
+                        }
+                        else if (env.has_plan_cancel() && g_plan_cancel_fn)
+                        {
+                            auto const& pc = env.plan_cancel();
+                            g_plan_cancel_fn(pc.character_guid(), pc.plan_id().c_str(),
+                                             pc.cancel_queue() ? 1 : 0, pc.reason().c_str());
                         }
                         else if (env.has_error())
                         {
@@ -682,6 +711,80 @@ HODES_API void hodes_grpc_set_domain_event_callback(HodesGrpcDomainEventFn fn)
 HODES_API void hodes_grpc_set_llm_reply_callback(HodesGrpcLlmReplyFn fn)
 {
     g_llm_reply_fn = fn;
+}
+
+HODES_API void hodes_grpc_set_bot_plan_callback(HodesGrpcBotPlanFn fn)
+{
+    g_bot_plan_fn = fn;
+}
+
+HODES_API void hodes_grpc_set_plan_cancel_callback(HodesGrpcPlanCancelFn fn)
+{
+    g_plan_cancel_fn = fn;
+}
+
+HODES_API int32_t hodes_grpc_send_plan_status_report(char const* plan_id, uint64_t guid,
+                                                     char const* bot_name, char const* caller_name,
+                                                     char const* channel, char const* status,
+                                                     uint32_t step_index, char const* step_op,
+                                                     char const* reason, char const* summary,
+                                                     int32_t report_to_player)
+{
+    try
+    {
+        if (!g_started.load(std::memory_order_acquire) || g_stop.load(std::memory_order_acquire) ||
+            !g_connected.load(std::memory_order_acquire))
+            return 0;
+
+        PluginConfig cfg;
+        {
+            std::lock_guard<std::mutex> lk(g_cfg_mtx);
+            cfg.server_adapter = g_cfg.server_adapter;
+            cfg.realm_id = g_cfg.realm_id;
+            cfg.max_queue = g_cfg.max_queue;
+        }
+
+        hodes::anima::v1::WorldEnvelope env;
+        auto* hdr = env.mutable_header();
+        hdr->set_protocol_major(kProtocolMajor);
+        hdr->set_protocol_minor(kProtocolMinor);
+        hdr->set_instance_id(MakeInstanceId());
+        hdr->set_message_id(NextMessageId());
+        hdr->set_sent_at_unix_ms(NowUnixMs());
+        hdr->mutable_identity()->set_server_adapter(cfg.server_adapter);
+        hdr->mutable_identity()->set_realm_id(cfg.realm_id);
+        hdr->mutable_identity()->set_character_guid(guid);
+
+        auto* rep = env.mutable_plan_status_report();
+        rep->set_plan_id(plan_id ? plan_id : "");
+        rep->set_character_guid(guid);
+        rep->set_bot_name(bot_name ? bot_name : "");
+        rep->set_caller_name(caller_name ? caller_name : "");
+        rep->set_channel(channel ? channel : "party");
+        rep->set_status(status ? status : "");
+        rep->set_step_index(step_index);
+        rep->set_step_op(step_op ? step_op : "");
+        rep->set_reason(reason ? reason : "");
+        rep->set_summary(summary ? summary : "");
+        rep->set_report_to_player(report_to_player != 0);
+
+        {
+            std::lock_guard<std::mutex> lk(g_queue_mtx);
+            if (g_outbox.size() >= cfg.max_queue)
+            {
+                g_dropped.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+            g_outbox.push_back(std::move(env));
+        }
+        g_queue_cv.notify_one();
+        return 1;
+    }
+    catch (...)
+    {
+        g_errors.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
 }
 
 HODES_API int32_t hodes_grpc_send_soul_mutation(uint64_t guid, char const* mutation_type,

@@ -23450,6 +23450,7 @@ bool AnimaIdleTickAndPerception(BotAI& ai, BotSnapshotView const& s, GroupSnapsh
     q.is_mounted = s.is_mounted();
     q.in_instance = s.is_in_instance();
     q.in_group = s.in_group() || g.exists();
+    s.position(q.pos_x, q.pos_y, q.pos_z);
     FillAnimaWorldQuery(s, caps, q);
 
     auto const verdict = AnimaHooks::QueryTickDecision(q);

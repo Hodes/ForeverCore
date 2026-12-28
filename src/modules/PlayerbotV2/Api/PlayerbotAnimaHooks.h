@@ -133,6 +133,9 @@ struct TickQuery
     std::string party_mode = "controlled";
     uint32 attackers_count = 0;
     bool in_pvp = false;
+    float pos_x = 0.0f;
+    float pos_y = 0.0f;
+    float pos_z = 0.0f;
     CombatMetricsData metrics;
     std::vector<QuestSummary> quests;
     std::vector<ItemSummary> inventory;

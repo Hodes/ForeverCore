@@ -190,6 +190,11 @@ std::atomic<uint64> g_sync_timeouts{ 0 };
 std::atomic<uint64> g_subscribed_hooks{ 0 };
 std::atomic<uint64> g_world_events{ 0 };
 std::atomic<uint64> g_effects_queued{ 0 };
+std::atomic<bool> g_has_active_plans{ false };
+std::atomic<uint64> g_plans_active{ 0 };
+std::atomic<uint64> g_plans_completed{ 0 };
+std::atomic<uint64> g_plans_failed{ 0 };
+std::atomic<uint64> g_plans_cancelled{ 0 };
 std::atomic<bool> g_startup_probe_ok{ false };
 
 std::shared_mutex g_subs_mtx;
@@ -302,6 +307,8 @@ enum class TaskKind : uint8
     EvalMovementPolicy = 4,
     EvalTickProposal = 5,
     DispatchWorldEvent = 6,
+    SubmitPlan = 7,
+    CancelPlan = 8,
 };
 
 struct WorkItem
@@ -314,6 +321,10 @@ struct WorkItem
     float base_rate = 1.0f;
     bool in_instance = false;
     uint32 ttl_ms = 400u;
+    BotPlanData plan_data;
+    std::string plan_id;
+    bool plan_cancel_queue = true;
+    std::string plan_cancel_reason;
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
     Playerbot::AnimaHooks::SocialObserveEvent social_ev;
     Playerbot::AnimaHooks::CombatRuleQuery combat_q;
@@ -484,15 +495,70 @@ Playerbot::AnimaHooks::ActionEffectData DictToEffect(py::dict const& d)
         if (p.contains("reply_event"))  eff.str2 = p["reply_event"].cast<std::string>();
         if (p.contains("memory_scope")) eff.str3 = p["memory_scope"].cast<std::string>();
         if (p.contains("player_name"))  eff.str4 = p["player_name"].cast<std::string>();
+        std::string csv;
         if (p.contains("choices"))
         {
-            std::string csv;
             for (auto c : p["choices"])
             {
                 if (!csv.empty()) csv.push_back(',');
                 csv += py::cast<std::string>(c);
             }
-            eff.json_payload = std::move(csv);
+        }
+        std::string ctx_json = "{}";
+        if (p.contains("context") && py::isinstance<py::dict>(p["context"]))
+        {
+            try
+            {
+                ctx_json = py::module_::import("json").attr("dumps")(p["context"]).cast<std::string>();
+            }
+            catch (...)
+            {
+                ctx_json = "{}";
+            }
+        }
+        eff.json_payload = csv + "\x1f" + ctx_json;
+    }
+    else if (eff.kind == "plan_status_report")
+    {
+        if (p.contains("plan_id"))          eff.str1 = p["plan_id"].cast<std::string>();
+        if (p.contains("bot_name"))         eff.str2 = p["bot_name"].cast<std::string>();
+        if (p.contains("caller_name"))      eff.str3 = p["caller_name"].cast<std::string>();
+        if (p.contains("channel"))          eff.str4 = p["channel"].cast<std::string>();
+        if (p.contains("status"))           eff.json_payload = p["status"].cast<std::string>();
+        if (p.contains("bot_guid"))         eff.uint1 = p["bot_guid"].cast<uint64>();
+        if (p.contains("step_index"))       eff.uint2 = p["step_index"].cast<uint32>();
+        if (p.contains("report_to_player")) eff.flag1 = p["report_to_player"].cast<bool>();
+        // Encode step_op|reason|summary in a compact JSON-like string? Use py::module_::import("json") in caller or pack with '\x1f'
+        std::string extra_op = p.contains("step_op") ? p["step_op"].cast<std::string>() : "";
+        std::string extra_reason = p.contains("reason") ? p["reason"].cast<std::string>() : "";
+        std::string extra_summary = p.contains("summary") ? p["summary"].cast<std::string>() : "";
+        eff.json_payload = eff.json_payload + "\x1f" + extra_op + "\x1f" + extra_reason + "\x1f" + extra_summary;
+    }
+    else if (eff.kind == "plan_command")
+    {
+        if (p.contains("op"))     eff.str1 = p["op"].cast<std::string>();
+        if (p.contains("target"))
+        {
+            if (py::isinstance<py::dict>(p["target"]))
+            {
+                py::dict td = p["target"].cast<py::dict>();
+                if (td.contains("guid"))  eff.uint1 = td["guid"].cast<uint64>();
+                if (td.contains("name"))  eff.str2 = td["name"].cast<std::string>();
+                if (td.contains("entry") && eff.int1 == 0) eff.int1 = td["entry"].cast<int32>();
+            }
+            else
+                eff.str2 = p["target"].cast<std::string>();
+        }
+        if (p.contains("name"))     eff.str3 = p["name"].cast<std::string>();
+        else if (p.contains("item_name")) eff.str3 = p["item_name"].cast<std::string>();
+        if (p.contains("quest_id")) eff.uint2 = p["quest_id"].cast<uint32>();
+        else if (p.contains("qty")) eff.uint2 = p["qty"].cast<uint32>();
+        if (p.contains("copper"))   eff.num1 = p["copper"].cast<float>();
+        if (p.contains("entry_id"))
+        {
+            int32 const eid = p["entry_id"].cast<int32>();
+            if (eid > 0 || eff.int1 == 0)
+                eff.int1 = eid;
         }
     }
     return eff;
@@ -524,8 +590,41 @@ bool TryDispatchAsyncSoulOrLlmEffect(uint64 bot_guid, std::string const& bot_nam
     {
         std::string const req_id = "llm-" + std::to_string(bot_guid) + "-" +
             std::to_string(s_llm_seq.fetch_add(1, std::memory_order_relaxed) + 1);
+        std::string choices_csv = eff.json_payload;
+        std::string ctx_json = "{}";
+        if (auto const sep = eff.json_payload.find('\x1f'); sep != std::string::npos)
+        {
+            choices_csv = eff.json_payload.substr(0, sep);
+            ctx_json = eff.json_payload.substr(sep + 1);
+            if (ctx_json.empty()) ctx_json = "{}";
+        }
         HodesAnima::Transport::SendLlmDecisionRequest(
-            req_id, bot_guid, bot_name, eff.str1, eff.str2, eff.str3, eff.str4, eff.json_payload, "{}");
+            req_id, bot_guid, bot_name, eff.str1, eff.str2, eff.str3, eff.str4, choices_csv, ctx_json);
+        return true;
+    }
+    if (eff.kind == "plan_status_report")
+    {
+        std::vector<std::string> parts;
+        std::stringstream ss(eff.json_payload);
+        std::string tok;
+        while (std::getline(ss, tok, '\x1f'))
+            parts.push_back(tok);
+        std::string const status = parts.size() > 0 ? parts[0] : "";
+        std::string const step_op = parts.size() > 1 ? parts[1] : "";
+        std::string const reason = parts.size() > 2 ? parts[2] : "";
+        std::string const summary = parts.size() > 3 ? parts[3] : "";
+        HodesAnima::Transport::SendPlanStatusReport(
+            eff.str1,
+            eff.uint1 > 0 ? eff.uint1 : bot_guid,
+            eff.str2.empty() ? bot_name : eff.str2,
+            eff.str3,
+            eff.str4,
+            status,
+            eff.uint2,
+            step_op,
+            reason,
+            summary,
+            eff.flag1);
         return true;
     }
     return false;
@@ -622,6 +721,19 @@ void SyncStatsFromHost(py::object& host)
     g_reloads.store(st["reloads"].cast<uint64>(), std::memory_order_relaxed);
     g_reload_failures.store(st["reload_failures"].cast<uint64>(), std::memory_order_relaxed);
     SetLastError(st["last_error"].cast<std::string>());
+    try
+    {
+        py::dict ps = host.attr("plan_stats")().cast<py::dict>();
+        uint64 const active = ps["active"].cast<uint64>();
+        g_plans_active.store(active, std::memory_order_relaxed);
+        g_has_active_plans.store(active > 0, std::memory_order_release);
+        g_plans_completed.store(ps["completed"].cast<uint64>(), std::memory_order_relaxed);
+        g_plans_failed.store(ps["failed"].cast<uint64>(), std::memory_order_relaxed);
+        g_plans_cancelled.store(ps["cancelled"].cast<uint64>(), std::memory_order_relaxed);
+    }
+    catch (...)
+    {
+    }
 }
 
 ControlResult EnqueueControl(std::function<ControlResult(py::object&)> fn, uint32 timeout_ms, bool is_sync_chat = false)
@@ -919,6 +1031,11 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                         payload["metrics"] = std::move(metrics);
                         payload["world"] = std::move(world);
                         payload["in_pvp"] = q.in_pvp;
+                        py::list pos_list;
+                        pos_list.append(q.pos_x);
+                        pos_list.append(q.pos_y);
+                        pos_list.append(q.pos_z);
+                        payload["pos"] = std::move(pos_list);
 
                         py::dict res = host.attr("evaluate_tick")(q.hook_name, std::move(payload)).cast<py::dict>();
                         auto const dt_us = uint32(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -930,8 +1047,16 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                         std::vector<Playerbot::AnimaHooks::ActionEffectData> local_effects;
                         for (auto& eff : verdict.effects)
                         {
-                            if (!TryDispatchAsyncSoulOrLlmEffect(q.bot_guid, q.bot_name, eff))
-                                local_effects.push_back(std::move(eff));
+                            if (TryDispatchAsyncSoulOrLlmEffect(q.bot_guid, q.bot_name, eff))
+                                continue;
+                            if (eff.kind == "plan_command" || eff.kind == "cast_spell" ||
+                                eff.kind == "stop_attack" || eff.kind == "hold_position" ||
+                                (eff.kind == "move_to" && q.hook_name == "group.tick"))
+                            {
+                                QueuePendingEffect(q.bot_guid, std::move(eff));
+                                continue;
+                            }
+                            local_effects.push_back(std::move(eff));
                         }
                         verdict.effects = std::move(local_effects);
                         StoreTickProposal(item.cache_key, std::move(verdict),
@@ -986,6 +1111,83 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                         {
                             if (!TryDispatchAsyncSoulOrLlmEffect(ev.bot_guid, ev.bot_name, eff))
                                 QueuePendingEffect(ev.bot_guid, std::move(eff));
+                        }
+                        if (res.contains("plan_effects") && py::isinstance<py::list>(res["plan_effects"]))
+                        {
+                            for (auto pe : res["plan_effects"].cast<py::list>())
+                            {
+                                if (!py::isinstance<py::dict>(pe))
+                                    continue;
+                                py::dict pd = pe.cast<py::dict>();
+                                uint64 const t_guid = pd.contains("bot_guid") ? pd["bot_guid"].cast<uint64>() : ev.bot_guid;
+                                auto eff = DictToEffect(pd);
+                                if (!TryDispatchAsyncSoulOrLlmEffect(t_guid, "", eff))
+                                    QueuePendingEffect(t_guid, std::move(eff));
+                            }
+                        }
+                    }
+                    catch (std::exception const& e)
+                    {
+                        g_errors.fetch_add(1, std::memory_order_relaxed);
+                        SetLastError(e.what());
+                    }
+                    continue;
+                }
+
+                if (item.kind == TaskKind::SubmitPlan)
+                {
+                    try
+                    {
+                        auto const& pd = item.plan_data;
+                        py::module_ json_mod = py::module_::import("json");
+                        py::object parsed = json_mod.attr("loads")(pd.plan_json.empty() ? "{\"steps\":[]}" : pd.plan_json);
+                        py::dict env;
+                        env["plan_id"] = pd.plan_id;
+                        env["character_guid"] = pd.character_guid;
+                        env["bot_name"] = pd.bot_name;
+                        env["caller_name"] = pd.caller_name;
+                        env["caller_role"] = pd.caller_role;
+                        env["channel"] = pd.channel;
+                        env["summary"] = pd.summary;
+                        env["queue_mode"] = pd.queue_mode;
+                        env["depends_on_prev"] = pd.depends_on_prev;
+                        env["queue_ttl_s"] = pd.queue_ttl_s;
+                        env["combat_pause_timeout_s"] = pd.combat_pause_timeout_s;
+                        env["report_on_fail"] = pd.report_on_fail;
+                        env["report_on_timeout"] = pd.report_on_timeout;
+                        env["reaction_jitter_ms"] = pd.reaction_jitter_ms;
+                        if (py::isinstance<py::dict>(parsed) && parsed.cast<py::dict>().contains("steps"))
+                            env["steps"] = parsed.cast<py::dict>()["steps"];
+                        else
+                            env["steps"] = py::list();
+
+                        py::dict res = host.attr("submit_plan")(std::move(env)).cast<py::dict>();
+                        SyncStatsFromHost(host);
+                        for (auto& eff : ParseEffectsList(res))
+                        {
+                            if (!TryDispatchAsyncSoulOrLlmEffect(pd.character_guid, pd.bot_name, eff))
+                                QueuePendingEffect(pd.character_guid, std::move(eff));
+                        }
+                    }
+                    catch (std::exception const& e)
+                    {
+                        g_errors.fetch_add(1, std::memory_order_relaxed);
+                        SetLastError(e.what());
+                    }
+                    continue;
+                }
+
+                if (item.kind == TaskKind::CancelPlan)
+                {
+                    try
+                    {
+                        py::dict res = host.attr("cancel_plan")(
+                            item.bot_guid, item.plan_id, item.plan_cancel_queue, item.plan_cancel_reason).cast<py::dict>();
+                        SyncStatsFromHost(host);
+                        for (auto& eff : ParseEffectsList(res))
+                        {
+                            if (!TryDispatchAsyncSoulOrLlmEffect(item.bot_guid, "", eff))
+                                QueuePendingEffect(item.bot_guid, std::move(eff));
                         }
                     }
                     catch (std::exception const& e)
@@ -1258,6 +1460,10 @@ RuntimeStats GetStats()
     st.subscribed_hooks = g_subscribed_hooks.load(std::memory_order_relaxed);
     st.world_events = g_world_events.load(std::memory_order_relaxed);
     st.effects_queued = g_effects_queued.load(std::memory_order_relaxed);
+    st.plans_active = g_plans_active.load(std::memory_order_relaxed);
+    st.plans_completed = g_plans_completed.load(std::memory_order_relaxed);
+    st.plans_failed = g_plans_failed.load(std::memory_order_relaxed);
+    st.plans_cancelled = g_plans_cancelled.load(std::memory_order_relaxed);
     ComputePercentiles(st.p50_us, st.p95_us, st.p99_us);
     st.startup_probe_ok = g_startup_probe_ok.load(std::memory_order_relaxed);
     st.last_error = GetLastError();
@@ -1676,7 +1882,25 @@ bool HasActiveHook(char const* hook_name)
 #ifdef HODES_ANIMA_WITH_PYTHON
     if (!hook_name || !*hook_name)
         return false;
-    if (!g_running.load(std::memory_order_acquire) || g_subscribed_hooks.load(std::memory_order_acquire) == 0)
+    if (!g_running.load(std::memory_order_acquire))
+        return false;
+    if (g_has_active_plans.load(std::memory_order_acquire))
+    {
+        if (std::strcmp(hook_name, "idle.tick") == 0 ||
+            std::strcmp(hook_name, "group.tick") == 0 ||
+            std::strcmp(hook_name, "life.resurrected") == 0 ||
+            std::strcmp(hook_name, "life.died") == 0 ||
+            std::strcmp(hook_name, "combat.enter") == 0 ||
+            std::strcmp(hook_name, "combat.leave") == 0 ||
+            std::strcmp(hook_name, "quest.completed") == 0 ||
+            std::strcmp(hook_name, "group.member_joined") == 0 ||
+            std::strcmp(hook_name, "social.chat_received") == 0 ||
+            std::strcmp(hook_name, "spell.cast") == 0 ||
+            std::strcmp(hook_name, "plan.llm_decision") == 0 ||
+            std::strcmp(hook_name, "world.loot_item") == 0)
+            return true;
+    }
+    if (g_subscribed_hooks.load(std::memory_order_acquire) == 0)
         return false;
     std::shared_lock<std::shared_mutex> lk(g_subs_mtx);
     return g_subscriptions.find(hook_name) != g_subscriptions.end();
@@ -1691,15 +1915,120 @@ uint32 RequiredCapabilities(char const* hook_name)
 #ifdef HODES_ANIMA_WITH_PYTHON
     if (!hook_name || !*hook_name)
         return Playerbot::AnimaHooks::Cap_None;
-    if (!g_running.load(std::memory_order_acquire) || g_subscribed_hooks.load(std::memory_order_acquire) == 0)
+    if (!g_running.load(std::memory_order_acquire))
         return Playerbot::AnimaHooks::Cap_None;
+    uint32 extra = Playerbot::AnimaHooks::Cap_None;
+    if (g_has_active_plans.load(std::memory_order_acquire))
+    {
+        if (std::strcmp(hook_name, "idle.tick") == 0 || std::strcmp(hook_name, "group.tick") == 0)
+            extra = Playerbot::AnimaHooks::Cap_NearbyUnits |
+                    Playerbot::AnimaHooks::Cap_NearbyObjects |
+                    Playerbot::AnimaHooks::Cap_Quests |
+                    Playerbot::AnimaHooks::Cap_Inventory |
+                    Playerbot::AnimaHooks::Cap_Buffs;
+    }
+    if (g_subscribed_hooks.load(std::memory_order_acquire) == 0)
+        return extra;
     std::shared_lock<std::shared_mutex> lk(g_subs_mtx);
     if (auto it = g_subscriptions.find(hook_name); it != g_subscriptions.end())
-        return it->second;
-    return Playerbot::AnimaHooks::Cap_None;
+        return it->second | extra;
+    return extra;
 #else
     (void)hook_name;
     return Playerbot::AnimaHooks::Cap_None;
+#endif
+}
+
+void SubmitPlan(BotPlanData const& plan)
+{
+#ifdef HODES_ANIMA_WITH_PYTHON
+    if (!g_running.load(std::memory_order_acquire) || plan.character_guid == 0)
+        return;
+    {
+        std::lock_guard<std::mutex> lk(g_queue_mtx);
+        if (g_stopping)
+            return;
+        WorkItem item;
+        item.kind = TaskKind::SubmitPlan;
+        item.bot_guid = plan.character_guid;
+        item.plan_data = plan;
+        g_queue.push_back(std::move(item));
+    }
+    g_queue_cv.notify_one();
+#else
+    (void)plan;
+#endif
+}
+
+void CancelPlan(uint64 bot_guid, std::string const& plan_id, bool cancel_queue, std::string const& reason)
+{
+#ifdef HODES_ANIMA_WITH_PYTHON
+    if (!g_running.load(std::memory_order_acquire) || bot_guid == 0)
+        return;
+    {
+        std::lock_guard<std::mutex> lk(g_queue_mtx);
+        if (g_stopping)
+            return;
+        WorkItem item;
+        item.kind = TaskKind::CancelPlan;
+        item.bot_guid = bot_guid;
+        item.plan_id = plan_id;
+        item.plan_cancel_queue = cancel_queue;
+        item.plan_cancel_reason = reason;
+        g_queue.push_back(std::move(item));
+    }
+    g_queue_cv.notify_one();
+#else
+    (void)bot_guid; (void)plan_id; (void)cancel_queue; (void)reason;
+#endif
+}
+
+bool ControlPlan(std::string const& action, std::string const& bot_target, std::string& out_summary)
+{
+#ifdef HODES_ANIMA_WITH_PYTHON
+    auto res = EnqueueControl([action, bot_target](py::object& host) -> ControlResult {
+        py::dict r = host.attr("control_plan")(action, bot_target).cast<py::dict>();
+        bool const ok = r["ok"].cast<bool>();
+        if (!ok)
+            return { false, r.contains("error") ? r["error"].cast<std::string>() : "error" };
+        if (action == "status")
+        {
+            std::ostringstream oss;
+            oss << "plans(active/ok/fail/cancel)="
+                << r["active_count"].cast<uint64>() << "/"
+                << r["completed"].cast<uint64>() << "/"
+                << r["failed"].cast<uint64>() << "/"
+                << r["cancelled"].cast<uint64>();
+            for (auto item : r["plans"].cast<py::list>())
+            {
+                py::dict pd = item.cast<py::dict>();
+                oss << " | " << pd["bot_name"].cast<std::string>()
+                    << " step=" << pd["step_index"].cast<uint32>() << "/" << pd["steps_total"].cast<uint32>()
+                    << " wait=" << (pd["waiting_kind"].cast<std::string>().empty() ? "-" : pd["waiting_kind"].cast<std::string>())
+                    << " q=" << pd["queued"].cast<uint32>()
+                    << " (" << pd["summary"].cast<std::string>() << ")";
+            }
+            return { true, oss.str() };
+        }
+        if (r.contains("plan_effects") && py::isinstance<py::list>(r["plan_effects"]))
+        {
+            for (auto pe : r["plan_effects"].cast<py::list>())
+            {
+                py::dict pd = pe.cast<py::dict>();
+                uint64 const t_guid = pd.contains("bot_guid") ? pd["bot_guid"].cast<uint64>() : 0;
+                auto eff = DictToEffect(pd);
+                if (!TryDispatchAsyncSoulOrLlmEffect(t_guid, "", eff))
+                    QueuePendingEffect(t_guid, std::move(eff));
+            }
+        }
+        return { true, "plan " + action + " OK (affected=" + std::to_string(r["affected"].cast<uint32>()) + ")" };
+    }, 3000u);
+    out_summary = std::move(res.summary);
+    return res.ok;
+#else
+    (void)action; (void)bot_target;
+    out_summary = "Built without BUILD_HODES_ANIMA_PYTHON";
+    return false;
 #endif
 }
 
@@ -1793,7 +2122,14 @@ void EmitWorldEvent(Playerbot::AnimaHooks::WorldEventNotice const& ev)
         std::lock_guard<std::mutex> lk(g_cfg_mtx);
         if (!g_cfg.enabled || g_cfg.mode != "active" || !g_cfg.hook_world_events)
             return;
-        if (!IsBotAllowed(g_cfg, ev.bot_name))
+        bool const bypass_bot_filter = g_has_active_plans.load(std::memory_order_acquire) &&
+            (ev.event_name == "life.resurrected" ||
+             ev.event_name == "social.chat_received" ||
+             ev.event_name == "group.member_joined" ||
+             ev.event_name == "spell.cast" ||
+             ev.event_name == "quest.completed" ||
+             ev.event_name == "plan.llm_decision");
+        if (!bypass_bot_filter && !IsBotAllowed(g_cfg, ev.bot_name))
             return;
         cfg = g_cfg;
     }

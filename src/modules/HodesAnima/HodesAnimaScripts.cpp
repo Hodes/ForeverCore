@@ -3,22 +3,33 @@
 #include "State/SoulCache.h"
 #include "Transport/GrpcClient.h"
 
+#include "Bag.h"
 #include "Chat.h"
 #include "ChatCommand.h"
 #include "Creature.h"
 #include "DB2Structure.h"
+#include "GameObject.h"
 #include "Group.h"
 #include "Item.h"
+#include "ItemTemplate.h"
 #include "Log.h"
+#include "Loot.h"
 #include "Map.h"
+#include "MotionMaster.h"
 #include "ObjectAccessor.h"
+#include "ObjectMgr.h"
 #include "Player.h"
+#include "QuestPackets.h"
 #include "RBAC.h"
 #include "ScriptMgr.h"
 #include "SharedDefines.h"
+#include "SocialMgr.h"
 #include "Spell.h"
 #include "SpellInfo.h"
+#include "SpellMgr.h"
 #include "StringFormat.h"
+#include "TradeData.h"
+#include "WorldSession.h"
 
 #include <chrono>
 #include <mutex>
@@ -122,6 +133,63 @@ uint32 PickRoleSpell(Player* player, std::string const& role)
     return 0;
 }
 
+uint32 FindKnownMountSpell(Player* player)
+{
+    if (!player)
+        return 0;
+    for (auto const& [spell_id, ps] : player->GetSpellMap())
+    {
+        if (ps.state == PLAYERSPELL_REMOVED || !ps.active || ps.disabled)
+            continue;
+        SpellInfo const* info = sSpellMgr->GetSpellInfo(spell_id, DIFFICULTY_NONE);
+        if (info && info->HasAura(SPELL_AURA_MOUNTED))
+            return spell_id;
+    }
+    return 0;
+}
+
+Item* FindBagItem(Player* player, uint32 entry_id, std::string const& item_name, bool allow_quest, bool allow_hearthstone)
+{
+    if (!player)
+        return nullptr;
+    auto check = [&](Item* it) -> bool {
+        if (!it)
+            return false;
+        ItemTemplate const* tmpl = it->GetTemplate();
+        if (!tmpl)
+            return false;
+        if (tmpl->GetClass() == ITEM_CLASS_WEAPON || tmpl->GetClass() == ITEM_CLASS_ARMOR)
+            return false;
+        if (!allow_quest && tmpl->GetClass() == ITEM_CLASS_QUEST)
+            return false;
+        if (!allow_hearthstone && it->GetEntry() == 6948)
+            return false;
+        if (entry_id > 0 && it->GetEntry() == entry_id)
+            return true;
+        if (!item_name.empty())
+        {
+            std::string const nm = tmpl->GetName(DEFAULT_LOCALE);
+            if (nm == item_name || nm.find(item_name) != std::string::npos)
+                return true;
+        }
+        return false;
+    };
+
+    for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+        if (Item* it = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot); check(it))
+            return it;
+    for (uint8 bag_slot = INVENTORY_SLOT_BAG_START; bag_slot < INVENTORY_SLOT_BAG_END; ++bag_slot)
+    {
+        if (Bag* bag = player->GetBagByPos(bag_slot))
+        {
+            for (uint32 slot = 0; slot < bag->GetBagSize(); ++slot)
+                if (Item* it = bag->GetItemByPos(slot); check(it))
+                    return it;
+        }
+    }
+    return nullptr;
+}
+
 void ExecutePendingEffect(HodesAnima::Runtime::PendingWorldEffect const& item)
 {
     auto const& eff = item.effect;
@@ -196,8 +264,250 @@ void ExecutePendingEffect(HodesAnima::Runtime::PendingWorldEffect const& item)
         {
             if (Player* tp = ObjectAccessor::FindPlayer(ObjectGuid::Create<HighGuid::Player>(eff.uint1)))
                 target = tp;
+            else
+                return;
         }
+        else if (!eff.str2.empty() && eff.str2 != "self")
+        {
+            if (Player* tp = ObjectAccessor::FindPlayerByName(eff.str2))
+                target = tp;
+            else
+                return;
+        }
+        if (target->GetMap() != p->GetMap())
+            return;
+        if (eff.str1 == "resurrect")
+        {
+            if (target->IsAlive())
+                return;
+        }
+        else if (target != p && !target->IsAlive())
+            return;
         p->CastSpell(target, spell_id, false);
+        return;
+    }
+
+    if (eff.kind == "move_to")
+    {
+        if (p->IsAlive())
+            p->GetMotionMaster()->MovePoint(0, eff.num1, eff.num2, eff.num3);
+        return;
+    }
+
+    if (eff.kind == "hold_position" || eff.kind == "stop_attack")
+    {
+        if (eff.kind == "stop_attack")
+            p->AttackStop();
+        else
+            p->StopMoving();
+        return;
+    }
+
+    if (eff.kind == "plan_command")
+    {
+        std::string const& op = eff.str1;
+        if (op == "move_to_player" || op == "follow")
+        {
+            Player* target = !eff.str2.empty() ? ObjectAccessor::FindPlayerByName(eff.str2) : nullptr;
+            if (!target && eff.uint1 > 0)
+                target = ObjectAccessor::FindPlayer(ObjectGuid::Create<HighGuid::Player>(eff.uint1));
+            if (target && target->GetMap() == p->GetMap() && p->IsAlive())
+            {
+                if (op == "follow")
+                    p->GetMotionMaster()->MoveFollow(target, 3.0f, float(M_PI));
+                else
+                    p->GetMotionMaster()->MovePoint(0, target->GetPositionX(), target->GetPositionY(), target->GetPositionZ());
+            }
+            return;
+        }
+        if (op == "move_to_unit" && p->IsAlive())
+        {
+            Unit* u = nullptr;
+            if (eff.int1 > 0)
+                u = p->FindNearestCreature(uint32(eff.int1), 80.0f);
+            if (!u && eff.uint1 > 0)
+                u = ObjectAccessor::FindPlayer(ObjectGuid::Create<HighGuid::Player>(eff.uint1));
+            if (u)
+                p->GetMotionMaster()->MovePoint(0, u->GetPositionX(), u->GetPositionY(), u->GetPositionZ());
+            return;
+        }
+        if (op == "stay")
+        {
+            p->StopMoving();
+            return;
+        }
+        if (op == "dismount")
+        {
+            if (p->IsMounted())
+                p->Dismount();
+            return;
+        }
+        if (op == "mount")
+        {
+            if (!p->IsMounted() && !p->IsInCombat())
+            {
+                uint32 const mount_spell = FindKnownMountSpell(p);
+                if (mount_spell > 0)
+                    p->CastSpell(p, mount_spell, false);
+            }
+            return;
+        }
+        if (op == "free_mode")
+        {
+            p->GetMotionMaster()->MoveIdle();
+            return;
+        }
+        if (op == "move_to_object" && eff.int1 > 0 && p->IsAlive())
+        {
+            if (GameObject* go = p->FindNearestGameObject(uint32(eff.int1), 60.0f))
+                p->GetMotionMaster()->MovePoint(0, go->GetPositionX(), go->GetPositionY(), go->GetPositionZ());
+            return;
+        }
+        if (op == "interact_npc" && eff.int1 > 0 && p->IsAlive())
+        {
+            if (Creature* c = p->FindNearestCreature(uint32(eff.int1), 15.0f))
+                p->SetFacingToObject(c);
+            return;
+        }
+        if (op == "interact_object" && eff.int1 > 0 && p->IsAlive())
+        {
+            if (GameObject* go = p->FindNearestGameObject(uint32(eff.int1), 15.0f))
+                go->Use(p);
+            return;
+        }
+        if (op == "turn_in_quest" && eff.uint2 > 0 && p->IsAlive())
+        {
+            if (Quest const* q = sObjectMgr->GetQuestTemplate(eff.uint2))
+            {
+                if (Creature* c = (eff.int1 > 0 ? p->FindNearestCreature(uint32(eff.int1), 15.0f) : nullptr))
+                {
+                    if (p->CanRewardQuest(q, false))
+                        p->RewardQuest(q, LootItemType::Item, 0, c, true);
+                }
+            }
+            return;
+        }
+        if (op == "accept_quest" && eff.uint2 > 0 && p->IsAlive())
+        {
+            if (Quest const* q = sObjectMgr->GetQuestTemplate(eff.uint2))
+            {
+                if (Creature* c = (eff.int1 > 0 ? p->FindNearestCreature(uint32(eff.int1), 15.0f) : nullptr))
+                {
+                    if (p->CanTakeQuest(q, false))
+                        p->AddQuestAndCheckCompletion(q, c);
+                }
+            }
+            return;
+        }
+        if (op == "use_item" && p->IsAlive())
+        {
+            Item* it = FindBagItem(p, uint32(eff.int1 > 0 ? eff.int1 : 0), eff.str3, /*allow_quest=*/true, /*allow_hearthstone=*/true);
+            if (!it)
+                return;
+            ItemTemplate const* tmpl = it->GetTemplate();
+            if (!tmpl)
+                return;
+            if (tmpl->GetClass() != ITEM_CLASS_CONSUMABLE && tmpl->GetClass() != ITEM_CLASS_QUEST && it->GetEntry() != 6948)
+                return;
+            for (auto const& eff_info : tmpl->Effects)
+            {
+                if (eff_info->SpellID > 0 && eff_info->TriggerType == ITEM_SPELLTRIGGER_ON_USE)
+                {
+                    SpellCastTargets targets;
+                    targets.SetUnitTarget(p);
+                    p->CastItemUseSpell(it, uint32(eff_info->SpellID), targets, ObjectGuid::Empty, { 0, 0, 0 });
+                    break;
+                }
+            }
+            return;
+        }
+        if (op == "trade" && p->IsAlive() && !p->IsInCombat() && !eff.str2.empty())
+        {
+            Player* target = ObjectAccessor::FindPlayerByName(eff.str2);
+            if (!target || target->GetMap() != p->GetMap() || !p->IsWithinDistInMap(target, 11.0f))
+                return;
+            if (p->GetTradeData() || target->GetTradeData())
+                return;
+            uint64 const copper = eff.num1 > 0.0f ? uint64(std::clamp(eff.num1, 0.0f, 100000.0f)) : 0u;
+            Item* it = nullptr;
+            if (eff.int1 > 0 || !eff.str3.empty())
+            {
+                it = FindBagItem(p, uint32(eff.int1 > 0 ? eff.int1 : 0), eff.str3, /*allow_quest=*/false, /*allow_hearthstone=*/false);
+                if (!it || it->IsSoulBound())
+                    return;
+            }
+            if (!it && copper == 0)
+                return;
+            p->InitiateTrade(target);
+            if (TradeData* td = p->GetTradeData())
+            {
+                if (it)
+                    td->SetItem(TradeSlots(0), it, true);
+                if (copper > 0)
+                    td->SetMoney(std::min<uint64>(copper, p->GetMoney()));
+            }
+            return;
+        }
+        if (op == "loot" && p->IsAlive())
+        {
+            std::list<Creature*> corpses;
+            FindCreatureOptions opts;
+            opts.IsAlive = FindCreatureAliveState::Dead;
+            if (eff.int1 > 0)
+                opts.CreatureId = uint32(eff.int1);
+            p->GetCreatureListWithOptionsInGrid(corpses, 11.0f, opts);
+            for (Creature* c : corpses)
+            {
+                Loot* loot = c ? c->GetLootForPlayer(p) : nullptr;
+                if (!loot || (loot->isLooted() && loot->items.empty() && loot->gold == 0))
+                    continue;
+                ObjectGuid const ownerGuid = loot->GetOwnerGUID();
+                for (uint8 slot = 0; slot < loot->items.size(); ++slot)
+                {
+                    NotNormalLootItem* ffaItem = nullptr;
+                    LootItem* li = loot->LootItemInSlot(slot, p, &ffaItem);
+                    if (!li || li->is_looted || li->is_blocked)
+                        continue;
+                    if (ffaItem && ffaItem->is_looted)
+                        continue;
+                    ItemPosCountVec dest;
+                    if (p->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, li->itemid, li->count) == EQUIP_ERR_OK)
+                        p->StoreLootItem(ownerGuid, slot, loot);
+                }
+                if (loot->gold > 0)
+                {
+                    p->ModifyMoney(loot->gold);
+                    loot->gold = 0;
+                }
+                if (WorldSession* sess = p->GetSession())
+                    sess->DoLootRelease(loot);
+                else
+                    p->SendLootRelease(c->GetGUID());
+                break;
+            }
+            return;
+        }
+        if (op == "friend_invite" && !eff.str2.empty())
+        {
+            if (Player* target = ObjectAccessor::FindPlayerByName(eff.str2))
+                if (p->GetSocial() && target->GetGUID() != p->GetGUID())
+                {
+                    ObjectGuid const acct_guid = target->GetSession() ? target->GetSession()->GetAccountGUID() : ObjectGuid::Empty;
+                    p->GetSocial()->AddToSocialList(target->GetGUID(), acct_guid, SOCIAL_FLAG_FRIEND);
+                }
+            return;
+        }
+        if (op == "share_quest" && eff.uint2 > 0 && p->GetGroup() && p->GetSession())
+        {
+            if (p->CanShareQuest(eff.uint2))
+            {
+                WorldPacket raw(CMSG_PUSH_QUEST_TO_PARTY);
+                WorldPackets::Quest::PushQuestToParty pkt(std::move(raw));
+                pkt.QuestID = eff.uint2;
+                p->GetSession()->HandlePushQuestToParty(pkt);
+            }
+            return;
+        }
         return;
     }
 }
@@ -298,6 +608,7 @@ public:
             return;
         auto ev = MakePlayerNotice("social.chat_received", player);
         ev.data_str.emplace_back("channel", "say");
+        ev.data_str.emplace_back("sender", player->GetName());
         ev.data_str.emplace_back("text", msg);
         HodesAnima::Runtime::EmitWorldEvent(ev);
 #else
@@ -627,6 +938,13 @@ public:
 
     std::span<ChatCommandBuilder const> GetCommands() const override
     {
+        static ChatCommandTable planTable =
+        {
+            { "status", HandlePlanStatus, rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
+            { "cancel", HandlePlanCancel, rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
+            { "pause",  HandlePlanPause,  rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
+            { "resume", HandlePlanResume, rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
+        };
         static ChatCommandTable subTable =
         {
             { "status",     HandleStatus,    rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
@@ -634,6 +952,7 @@ public:
             { "probe",      HandleProbe,     rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
             { "selftest",   HandleSelfTest,  rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
             { "grpc-probe", HandleGrpcProbe, rbac::RBAC_PERM_COMMAND_GM, Console::Yes },
+            { "plan",       planTable },
         };
         static ChatCommandTable rootTable =
         {
@@ -666,7 +985,7 @@ public:
             st.sessions_opened,
             st.sessions_closed));
         handler->SendSysMessage(Trinity::StringFormat(
-            "[HodesAnima] cache(hit/miss/exp)={}/{}/{} actions(veto/skip/intent/policy)={}/{}/{}/{} timeouts={} lat_us(p50/p95/p99)={}/{}/{}",
+            "[HodesAnima] cache(hit/miss/exp)={}/{}/{} actions(veto/skip/intent/policy)={}/{}/{}/{} plans(act/ok/fail/can)={}/{}/{}/{} timeouts={} lat_us(p50/p95/p99)={}/{}/{}",
             st.hits,
             st.misses,
             st.expired,
@@ -674,6 +993,10 @@ public:
             st.skips,
             st.intents,
             st.policies,
+            st.plans_active,
+            st.plans_completed,
+            st.plans_failed,
+            st.plans_cancelled,
             st.sync_timeouts,
             st.p50_us,
             st.p95_us,
@@ -683,7 +1006,7 @@ public:
 
         auto const gst = HodesAnima::Transport::GetStats();
         handler->SendSysMessage(Trinity::StringFormat(
-            "[HodesAnima][gRPC] built={} enabled={} connected={} mode={} srv_obs={} target={} proto=v{}.{} service={} sent/recv/ack/hb={}/{}/{}/{} ev(routed/shadow)={}/{} replies={} mut/dom/llm/lrep={}/{}/{}/{} reconnects={} dropped={} errors={}",
+            "[HodesAnima][gRPC] built={} enabled={} connected={} mode={} srv_obs={} target={} proto=v{}.{} service={} sent/recv/ack/hb={}/{}/{}/{} ev(routed/shadow)={}/{} replies={} mut/dom/llm/lrep={}/{}/{}/{} plan(rx/can/rep)={}/{}/{} reconnects={} dropped={} errors={}",
             gst.compiled_with_grpc ? 1 : 0,
             gst.enabled ? 1 : 0,
             gst.connected ? 1 : 0,
@@ -704,6 +1027,9 @@ public:
             gst.domain_events_received,
             gst.llm_requests_sent,
             gst.llm_replies_received,
+            gst.plans_received,
+            gst.plan_cancels_received,
+            gst.plan_reports_sent,
             gst.reconnects,
             gst.dropped_overflow,
             gst.errors));
@@ -753,6 +1079,38 @@ public:
         std::string summary;
         bool const ok = HodesAnima::Runtime::RunSelfTest(summary);
         handler->SendSysMessage(Trinity::StringFormat("[HodesAnima] {}", summary));
+        return ok;
+    }
+
+    static bool HandlePlanStatus(ChatHandler* handler, Optional<std::string> bot)
+    {
+        std::string summary;
+        bool const ok = HodesAnima::Runtime::ControlPlan("status", bot.value_or(""), summary);
+        handler->SendSysMessage(Trinity::StringFormat("[HodesAnima][Plan] {}", summary));
+        return ok;
+    }
+
+    static bool HandlePlanCancel(ChatHandler* handler, std::string bot)
+    {
+        std::string summary;
+        bool const ok = HodesAnima::Runtime::ControlPlan("cancel", bot, summary);
+        handler->SendSysMessage(Trinity::StringFormat("[HodesAnima][Plan] {}", summary));
+        return ok;
+    }
+
+    static bool HandlePlanPause(ChatHandler* handler, std::string bot)
+    {
+        std::string summary;
+        bool const ok = HodesAnima::Runtime::ControlPlan("pause", bot, summary);
+        handler->SendSysMessage(Trinity::StringFormat("[HodesAnima][Plan] {}", summary));
+        return ok;
+    }
+
+    static bool HandlePlanResume(ChatHandler* handler, std::string bot)
+    {
+        std::string summary;
+        bool const ok = HodesAnima::Runtime::ControlPlan("resume", bot, summary);
+        handler->SendSysMessage(Trinity::StringFormat("[HodesAnima][Plan] {}", summary));
         return ok;
     }
 };

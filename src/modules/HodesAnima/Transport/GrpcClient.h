@@ -17,7 +17,7 @@ struct GrpcStats
     std::string transport_mode = "observe";
     std::string target;
     uint32 protocol_major = 1u;
-    uint32 protocol_minor = 2u;
+    uint32 protocol_minor = 3u;
     std::string service_instance_id;
     uint64 reconnects = 0;
     uint64 envelopes_sent = 0;
@@ -33,6 +33,9 @@ struct GrpcStats
     uint64 domain_events_received = 0;
     uint64 llm_requests_sent = 0;
     uint64 llm_replies_received = 0;
+    uint64 plans_received = 0;
+    uint64 plan_cancels_received = 0;
+    uint64 plan_reports_sent = 0;
     std::string last_error;
 };
 
@@ -61,5 +64,10 @@ bool SendLlmDecisionRequest(std::string const& request_id, uint64 bot_guid, std:
                             std::string const& question, std::string const& reply_event,
                             std::string const& memory_scope, std::string const& player_name,
                             std::string const& choices_csv, std::string const& context_json);
+
+bool SendPlanStatusReport(std::string const& plan_id, uint64 bot_guid, std::string const& bot_name,
+                          std::string const& caller_name, std::string const& channel,
+                          std::string const& status, uint32 step_index, std::string const& step_op,
+                          std::string const& reason, std::string const& summary, bool report_to_player);
 
 } // namespace HodesAnima::Transport
