@@ -1108,6 +1108,7 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                         bot["attackers_count"] = q.attackers_count;
                         bot["map_id"] = q.map_id;
                         bot["agenda_available"] = q.agenda_available;
+                        bot["last_rule"] = q.last_rule;
 
                         py::dict metrics;
                         metrics["melee_attackers"] = q.metrics.melee_attackers;

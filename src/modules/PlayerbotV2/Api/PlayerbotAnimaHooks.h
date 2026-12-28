@@ -133,6 +133,7 @@ struct TickQuery
     std::string party_mode = "controlled";
     uint32 attackers_count = 0;
     bool in_pvp = false;
+    std::string last_rule;
     bool agenda_available = false;
     uint32 map_id = 0;
     float pos_x = 0.0f;
