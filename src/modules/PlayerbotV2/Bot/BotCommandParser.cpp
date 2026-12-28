@@ -1,5 +1,6 @@
 #include "BotCommandParser.h"
 #include "Api/BotLanguage.h"
+#include "BotBridgeHodesExt.h"
 #include "GroupOrderText.h"   // ClassifyGroupOrder: which refused whispers get an answer
 #include "BotBridgeFormat.h"   // Bridge::SafeOrder: the orders an unowned bot takes from its group
 #include "BotBridge.h"         // BotBridge::Trade for "trade me <things>"
@@ -3169,7 +3170,8 @@ bool BotCommandParser::DispatchSingle(Player* sender, Player* bot, std::string c
 {
     if (!sender || !bot) return false;
     // An everyday line in any client language ("folgt mir", "esperen aquí", "跟我来") is the order it stands for, as in party chat.
-    std::optional<std::string> const everyday = ::Playerbot::V2::EverydayOrder(raw_msg);
+    std::optional<std::string> const everyday = ::Playerbot::V2::EverydayOrder(raw_msg, Services::Config().bridge().open_world_free_party &&
+        sender->GetMap() && !sender->GetMap()->Instanceable());
     std::string const& msg = everyday ? *everyday : raw_msg;
     bool const direct = t_direct_whisper;
     t_whisper_replies = 0;
@@ -4355,6 +4357,8 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
         // chase uses the right offset.
         if (BotAI* ai = Services::Registry().ai(bot->GetGUID().GetCounter()))
         {
+            ai->set_party_mode(BotAI::PartyMode::Controlled, true);
+            ai->clear_manual_travel();
             AutoAssignFormationSlot(bot, *ai);
             ai->close_owner_order_window();   // a follow ends the attack / pull window: nothing it opened starts a fight again
             Push(bot, PetSetCommandStateIntent{1});   // and the pet comes along instead of staying on its target
@@ -4421,6 +4425,22 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
         Push(bot, WhisperIntent{sender->GetName(),
             fmt::format("Goto: moving to ({:.0f}, {:.0f}).", x, y)});
         return true;
+    }
+    if (cmd == "approach")
+    {
+        if (!bot->GetMap() || !sender->GetMap() || bot->GetMap()->Instanceable() || sender->GetMap()->Instanceable())
+            return false;
+        if (BotAI* ai = Services::Registry().ai(bot->GetGUID().GetCounter()))
+        {
+            if (bot->GetMap() != sender->GetMap() || bot->GetDistance(sender) > 80.0f)
+            {
+                BridgeHodesExt::StartManualTravel(bot, sender, ai, sender->GetMapId(), sender->GetPositionX(),
+                    sender->GetPositionY(), sender->GetPositionZ(), true);
+                return true;
+            }
+            return DispatchSingleImpl(sender, bot, "follow");
+        }
+        return false;
     }
     if (cmd == "come" || cmd == "summon")
     {
@@ -4816,6 +4836,8 @@ bool BotCommandParser::DispatchSingleImpl(Player* sender, Player* bot, std::stri
             // Resume ends the Stay / Follow / fallback / pull back; it does not start the dungeon autopilot (that is "go" or
             // "run": the 15 s autopilot window made a resumed tank walk off to the next pack on its own).
             ai->release_owner_lead(false);
+            if (bot->GetMap() && !bot->GetMap()->Instanceable())
+                ai->set_party_mode(BotAI::PartyMode::FreeOpenWorld, true);
             Push(bot, WhisperIntent{sender->GetName(), "Resume: autonomous."});
         }
         return true;

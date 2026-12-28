@@ -238,6 +238,14 @@ void FillBotExtras(Bridge::Event& e, Player* p, uint32& quest_id)
                 mode = "orbit";
         }
         e.fields.emplace_back("party_mode", mode);
+        auto const stance = ai->owner_stance();
+        e.fields.emplace_back("stance", stance == BotAI::OwnerStance::NoFight ? "passive" :
+            stance == BotAI::OwnerStance::Aggressive ? "aggressive" : "defensive");
+        e.numbers.emplace_back("follow_distance_yd", int64(ai->follow_distance() > 0.f ? ai->follow_distance() : 5.f));
+        e.numbers.emplace_back("aoe_enabled", !ai->aoe_denied());
+        e.numbers.emplace_back("gather_enabled", ai->gather_ordered());
+        e.fields.emplace_back("spacing", FormationSpacingName(ai->formation_spacing()));
+        e.numbers.emplace_back("formation_id", int64(ai->formation_type()));
         e.numbers.emplace_back("traveling", ai->manual_travel().set ? 1 : 0);
     }
 

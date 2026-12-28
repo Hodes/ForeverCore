@@ -170,3 +170,13 @@ TEST_CASE("GroupOrder: everyday orders in every client language", "[grouporder]"
     CHECK(EverydayOrder("Wait here!") == std::string("stay"));
     CHECK(EverydayOrder("follow me") == std::string("follow"));
 }
+
+
+TEST_CASE("Natural approach leaves explicit summon and addon Come intact", "[grouporder]")
+{
+    CHECK(ClassifyGroupOrder("venham aqui", true, true) == "approach");
+    CHECK(ClassifyGroupOrder("come here", true, true) == "approach");
+    CHECK(ClassifyGroupOrder("come", true, true) == "come");
+    CHECK(ClassifyGroupOrder("summon", true, true) == "summon");
+    CHECK(ClassifyGroupOrder("venham aqui", true, false) == "come");
+}

@@ -131,6 +131,7 @@ struct TickQuery
     bool in_instance = false;
     bool in_group = false;
     std::string party_mode = "controlled";
+    bool manual_travel = false;
     uint32 attackers_count = 0;
     bool in_pvp = false;
     std::string last_rule;
@@ -333,5 +334,8 @@ bool QueueMomentBridge(uint64 bot_guid, std::string const& what, std::string con
 
 void RegisterIsBotPlayerHook(IsBotPlayerFn fn);
 bool IsBotPlayer(uint64 bot_guid);
+// Apply a typed plan control using the same authorization and parser as the addon.
+bool ApplyPlanControl(uint64 bot_guid, std::string const& caller, std::string const& op,
+                      std::string const& value, float distance, bool enabled, bool& traveling);
 
 } // namespace Playerbot::AnimaHooks

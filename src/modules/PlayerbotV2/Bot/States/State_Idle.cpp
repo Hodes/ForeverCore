@@ -23269,7 +23269,7 @@ bool AnimaEdgeReady(uint64 bot_guid, char const* tag, uint64 subject, uint32 now
     return true;
 }
 
-void FillAnimaWorldQuery(BotSnapshotView const& s, uint32 caps, AnimaHooks::TickQuery& q)
+void FillAnimaWorldQuery(BotSnapshotView const& s, GroupSnapshotView const& g, uint32 caps, AnimaHooks::TickQuery& q)
 {
     float bx, by, bz;
     s.position(bx, by, bz);
@@ -23298,7 +23298,26 @@ void FillAnimaWorldQuery(BotSnapshotView const& s, uint32 caps, AnimaHooks::Tick
     }
     if (caps & AnimaHooks::Cap_NearbyUnits)
     {
+        // Group members have authoritative names and positions even when the
+        // ordinary nearby-friends scan omits a player or truncates its list.
+        if (auto const* members = g.members())
+            for (auto const& m : *members)
+            {
+                if (!m.online || m.guid == s.guid() || m.map_id != s.map_id()) continue;
+                if (q.nearby_units.size() >= 30) break;
+                AnimaHooks::UnitSummary us;
+                us.guid = m.guid.GetCounter();
+                us.name = m.name;
+                us.level = m.level;
+                us.hp_pct = m.max_hp > 0 ? int32((int64(m.hp) * 100) / m.max_hp) : 0;
+                us.distance_yd = std::sqrt((m.x-bx)*(m.x-bx) + (m.y-by)*(m.y-by) + (m.z-bz)*(m.z-bz));
+                us.is_player = true;
+                us.is_friendly = true;
+                q.nearby_units.push_back(std::move(us));
+            }
         auto push_unit = [&](NearbyUnit const& u, bool hostile, bool friendly) {
+            if (std::any_of(q.nearby_units.begin(), q.nearby_units.end(), [&](auto const& known) { return known.guid == u.guid.GetCounter() && known.is_player == u.is_player; }))
+                return;
             AnimaHooks::UnitSummary us;
             us.guid = u.guid.GetCounter();
             us.entry = u.entry;
@@ -23547,11 +23566,14 @@ bool AnimaIdleTickAndPerception(BotAI& ai, BotSnapshotView const& s, GroupSnapsh
     q.is_mounted = s.is_mounted();
     q.in_instance = s.is_in_instance();
     q.in_group = s.in_group() || g.exists();
+    q.manual_travel = ai.manual_travel().set;
+    q.party_mode = ai.effective_party_mode(s) == BotAI::PartyMode::FreeOpenWorld ? "free" :
+        ai.effective_party_mode(s) == BotAI::PartyMode::Orbit ? "orbit" : "controlled";
     q.last_rule = ai.last_rule_fired() ? ai.last_rule_fired() : "";
     q.agenda_available = !s.raw().movement.is_in_taxi && !ai.manual_travel().set && !ai.is_manual_mode(now) && !s.is_moving() && !q.in_group && !q.in_instance;
     q.map_id = s.map_id();
     s.position(q.pos_x, q.pos_y, q.pos_z);
-    FillAnimaWorldQuery(s, caps, q);
+    FillAnimaWorldQuery(s, g, caps, q);
 
     auto const verdict = AnimaHooks::QueryTickDecision(q);
     for (auto const& eff : verdict.effects)

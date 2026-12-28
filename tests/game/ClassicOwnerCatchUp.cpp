@@ -118,3 +118,21 @@ TEST_CASE("At most one catch-up per bot in the cooldown", "[ClassicOwnerCatchUp]
         again = again || CatchUpUpdate(st, true, true, 0.0f, 0.0f, t);
     CHECK_FALSE(again);
 }
+
+
+TEST_CASE("Hodes party members never recall across open world distance", "[ClassicOwnerCatchUp]")
+{
+    using namespace Playerbot::V2::Fleet;
+    for (float distance : {100.0f, 600.0f, 5000.0f})
+    {
+        CatchUpState state;
+        for (uint32_t t = 1000; t <= 60000; t += 1000)
+            CHECK_FALSE(CatchUpUpdate(state, AutomaticOwnerRecallAllowed(true, false, false), false, distance, 0.0f, t));
+    }
+    CatchUpState state;
+    for (uint32_t t = 1000; t <= 60000; t += 1000)
+        CHECK_FALSE(CatchUpUpdate(state, AutomaticOwnerRecallAllowed(true, false, false), true, 0.0f, 0.0f, t));
+    CHECK(AutomaticOwnerRecallAllowed(true, true, false));
+    CHECK(AutomaticOwnerRecallAllowed(true, false, true));
+    CHECK(AutomaticOwnerRecallAllowed(false, false, false));
+}

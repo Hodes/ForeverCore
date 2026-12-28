@@ -37,6 +37,12 @@ inline bool FlyBoardEligible(bool alive, bool in_combat, bool in_flight, bool on
     return alive && !in_combat && !in_flight && !on_transport_or_vehicle && same_map_instance && dist_to_owner <= kFlyBoardYards;
 }
 
+// In Hodes Anima's open world, distance never authorizes owner recall.
+inline bool AutomaticOwnerRecallAllowed(bool free_world_party, bool owner_in_instance, bool bot_in_instance)
+{
+    return !free_world_party || owner_in_instance || bot_in_instance;
+}
+
 // ---- Catch-up ----
 
 struct CatchUpState

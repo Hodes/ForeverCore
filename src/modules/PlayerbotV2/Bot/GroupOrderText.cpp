@@ -93,7 +93,7 @@ std::string_view TrimMarks(std::string_view s)
 
 } // namespace
 
-std::optional<std::string> EverydayOrder(std::string_view msg)
+std::optional<std::string> EverydayOrder(std::string_view msg, bool organic_approach)
 {
     std::string lower(msg);
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return char(c < 0x80 ? std::tolower(c) : c); });
@@ -102,11 +102,11 @@ std::optional<std::string> EverydayOrder(std::string_view msg)
         return std::nullopt;
     for (Alias const& a : kAliases)
         if (said == a.words)
-            return std::string(a.order);
+            return std::string(organic_approach && a.order == "come" ? "approach" : a.order);
     return std::nullopt;
 }
 
-std::optional<std::string> ClassifyGroupOrder(std::string_view msg, bool owner_words)
+std::optional<std::string> ClassifyGroupOrder(std::string_view msg, bool owner_words, bool organic_approach)
 {
     if (msg.empty() || msg.front() == ';')
         return std::nullopt;
@@ -129,8 +129,8 @@ std::optional<std::string> ClassifyGroupOrder(std::string_view msg, bool owner_w
     // quest orders, loot / loot all, sell grey, repair. "drop quest <name>" is an argument order below.
     // "lead" / "lead on" / "lead pause" / "lead off" hand the lead of a 5-man dungeon to the tank bot and back (BotCommandParser
     // ApplyLeadOrder, the ForeverBots Lead button).
-    static constexpr std::array<std::string_view, 24> kGroupOrders =
-        { "follow", "stay", "hold", "resume", "attack", "come", "disengage", "assist", "pull", "flee", "release",
+    static constexpr std::array<std::string_view, 25> kGroupOrders =
+        { "follow", "stay", "hold", "resume", "attack", "come", "approach", "disengage", "assist", "pull", "flee", "release",
           "fallback", "fall back", "pull back", "pullback", "pull and back", "back", "rally here", "mount", "dismount",
           "lead", "lead on", "lead pause", "lead off" };
     // "stance nofight" / "stance defensive" / "stance aggressive" (and the older add-on's "stance passive") are the ForeverBots panel's
@@ -171,7 +171,7 @@ std::optional<std::string> ClassifyGroupOrder(std::string_view msg, bool owner_w
         // The panel's Raid reset button (BotCommandParser::ApplyRaidResetOrder), answered once.
         order == "raid reset" || order == "reset raid";
     if (!arg_order && !owner_word)
-        if (std::optional<std::string> everyday = EverydayOrder(order))
+        if (std::optional<std::string> everyday = EverydayOrder(order, organic_approach))
             return everyday;
     if (!arg_order && !owner_word && std::find(kGroupOrders.begin(), kGroupOrders.end(), order) == kGroupOrders.end())
         return std::nullopt;

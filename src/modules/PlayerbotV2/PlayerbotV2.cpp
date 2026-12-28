@@ -1357,6 +1357,13 @@ static void ForEachBotWithOwner(Player* owner, std::function<void(Player*)> cons
 
 // A player who takes a flight takes the bots by him along (Fleet/OwnerCatchUp.h, Playerbot.Behavior.FlyWithOwner): each boards the same
 // route a moment after him, and the ones that could not are brought to him when he lands. Runs on the world thread, before the maps update.
+// Open-world party members must travel under their own movement policy.
+static bool AllowAutomaticOwnerRecall(Player const* owner, Player const* bot)
+{
+    return Fleet::AutomaticOwnerRecallAllowed(Services::Config().bridge().open_world_free_party,
+        owner->GetMap() && owner->GetMap()->Instanceable(), bot->GetMap() && bot->GetMap()->Instanceable());
+}
+
 static void DriveFlyWithOwner(uint32 now_ms)
 {
     struct Boarding { uint64 bot_low; uint32 due_ms; };
@@ -1465,6 +1472,8 @@ static void DriveFlyWithOwner(uint32 now_ms)
                 if (!bot || !bot->IsInWorld() || bot->IsInFlight() || bot->GetGroup() != owner->GetGroup())
                     continue;
                 if (bot->GetMap() == owner->GetMap() && bot->GetExactDist(owner) <= Fleet::kFlyBoardYards)
+                    continue;
+                if (!AllowAutomaticOwnerRecall(owner, bot))
                     continue;
                 if (std::string const why = Services::Population().BringToOwner(owner, bot, "flight landing"); why.empty())
                     TC_LOG_INFO("playerbot.v2", "[fly_with_owner] {} brought to {} at the landing", bot->GetName(), owner->GetName());
@@ -1585,6 +1594,8 @@ static void DriveRideWithOwner(uint32 now_ms)
                 }
                 if (!aboard && bot->GetMap() == owner->GetMap() && bot->GetExactDist(owner) <= 15.0f)
                     return;
+                if (!aboard && !AllowAutomaticOwnerRecall(owner, bot))
+                    return;
                 if (std::string const why = Services::Population().BringToOwner(owner, bot, aboard ? "ship step-off" : "ship landing"); why.empty())
                     TC_LOG_INFO("playerbot.v2", "[ride_with_owner] {} {} {} at ({:.0f},{:.0f},{:.0f}) map {}", bot->GetName(),
                                 aboard ? "steps off the ship with" : "missed the ship, brought to", owner->GetName(), owner->GetPositionX(),
@@ -1649,7 +1660,7 @@ static void DriveOwnerCatchUp(uint32 now_ms)
             bool const own_movement = ai && (ai->holding_position(game_ms) || ai->follow_drop_committed(game_ms) ||
                 (ai->is_manual_mode(game_ms) && (ai->owner_command() == BotAI::OwnerCommand::Engage || ai->owner_command() == BotAI::OwnerCommand::Action)) ||
                 (same && bmap->IsDungeon() && ai->dungeon_active()));
-            bool const eligible = owner_settled && (same || other_map) && !own_movement && bot->IsAlive() && !bot->IsInCombat() &&
+            bool const eligible = AllowAutomaticOwnerRecall(owner, bot) && owner_settled && (same || other_map) && !own_movement && bot->IsAlive() && !bot->IsInCombat() &&
                 !bot->IsInFlight() && !bot->GetTransport() && !bot->GetVehicle() && !bot->IsFalling() && !bot->IsBeingTeleported();
             float const gap = same ? bot->GetExactDist(owner) : 0.0f;
             float const dz = same ? bot->GetPositionZ() - owner->GetPositionZ() : 0.0f;
@@ -4908,7 +4919,8 @@ void Module::OnPartyChat(Player* sender, Group* group, std::string const& msg, b
         // "go" while the tank leads or is paused picks the lead up (BotCommandParser::ApplyLeadOrder); otherwise it is chatter.
         if (BotCommandParser::IsLeadGoWord(msg) && BotCommandParser::ApplyLeadOrder(sender, msg, raid_chat ? "raid" : "party"))
             return;
-        if (auto const order = ClassifyGroupOrder(msg, Services::Config().behavior_owner_commands()))
+        if (auto const order = ClassifyGroupOrder(msg, Services::Config().behavior_owner_commands(),
+            Services::Config().bridge().open_world_free_party && sender->GetMap() && !sender->GetMap()->Instanceable()))
             RouteGroupOrder(sender, group, *order);
         else if (auto const addressed = AddressedGroupOrder(msg, [group](std::string_view name) { return GroupHasBotNamed(group, name); }))
         {

@@ -720,6 +720,11 @@ Playerbot::AnimaHooks::ActionEffectData DictToEffect(py::dict const& d)
             else
                 eff.str2 = p["target"].cast<std::string>();
         }
+        if (p.contains("caller_name")) eff.str4 = p["caller_name"].cast<std::string>();
+        for (char const* key : { "mode", "stance", "formation", "spacing", "command", "value" })
+            if (p.contains(key)) eff.str2 = p[key].cast<std::string>();
+        if (p.contains("distance_yd")) eff.num1 = p["distance_yd"].cast<float>();
+        if (p.contains("enabled")) eff.flag2 = p["enabled"].cast<bool>();
         if (p.contains("name"))     eff.str3 = p["name"].cast<std::string>();
         else if (p.contains("item_name")) eff.str3 = p["item_name"].cast<std::string>();
         if (p.contains("quest_id")) eff.uint2 = p["quest_id"].cast<uint32>();
@@ -734,7 +739,7 @@ Playerbot::AnimaHooks::ActionEffectData DictToEffect(py::dict const& d)
         if (p.contains("target_level")) eff.int1 = p["target_level"].cast<int32>();
         if (p.contains("target_zone"))  eff.str4 = p["target_zone"].cast<std::string>();
         if (p.contains("relocate"))     eff.flag1 = p["relocate"].cast<bool>();
-        if (p.contains("operation_id") && eff.str3.empty()) eff.str3 = p["operation_id"].cast<std::string>();
+        if (p.contains("operation_id") && (eff.str3.empty() || p.contains("caller_name"))) eff.str3 = p["operation_id"].cast<std::string>();
         for (char const* list_key : { "prereq_ids", "completed_quest_ids" })
         {
             if (p.contains(list_key) && py::isinstance<py::list>(p[list_key]))
@@ -1123,6 +1128,7 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                         bot["in_instance"] = q.in_instance;
                         bot["in_group"] = q.in_group;
                         bot["party_mode"] = q.party_mode;
+                        bot["manual_travel"] = q.manual_travel;
                         bot["attackers_count"] = q.attackers_count;
                         bot["map_id"] = q.map_id;
                         bot["agenda_available"] = q.agenda_available;
@@ -2099,6 +2105,7 @@ bool HasActiveHook(char const* hook_name)
             std::strcmp(hook_name, "social.chat_received") == 0 ||
             std::strcmp(hook_name, "spell.cast") == 0 ||
             std::strcmp(hook_name, "plan.llm_decision") == 0 ||
+            std::strcmp(hook_name, "plan.control_result") == 0 ||
             std::strcmp(hook_name, "world.loot_item") == 0)
             return true;
     }
@@ -2330,7 +2337,7 @@ void EmitWorldEvent(Playerbot::AnimaHooks::WorldEventNotice const& ev)
              ev.event_name == "group.member_joined" ||
              ev.event_name == "spell.cast" ||
              ev.event_name == "quest.completed" ||
-             ev.event_name == "plan.llm_decision");
+             ev.event_name == "plan.llm_decision" || ev.event_name == "plan.control_result");
         if (!bypass_bot_filter && !IsBotAllowed(g_cfg, ev.bot_name))
             return;
         cfg = g_cfg;

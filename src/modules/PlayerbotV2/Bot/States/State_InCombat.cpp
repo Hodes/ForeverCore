@@ -2397,6 +2397,9 @@ bool AnimaCombatTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView cons
         q.is_mounted = s.is_mounted();
         q.in_instance = false;
         q.in_group = s.in_group() || g.exists();
+        q.manual_travel = ai.manual_travel().set;
+        q.party_mode = ai.effective_party_mode(s) == BotAI::PartyMode::FreeOpenWorld ? "free" :
+            ai.effective_party_mode(s) == BotAI::PartyMode::Orbit ? "orbit" : "controlled";
         q.attackers_count = n;
         q.in_pvp = any_player;
         if (caps & AnimaHooks::Cap_CombatMetrics)

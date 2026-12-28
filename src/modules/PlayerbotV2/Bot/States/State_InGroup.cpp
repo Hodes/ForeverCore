@@ -146,6 +146,9 @@ void DispatchInGroup(BotAI& ai,
         q.is_moving = snapshot.is_moving();
         q.in_instance = snapshot.is_in_instance();
         q.in_group = true;
+        q.manual_travel = ai.manual_travel().set;
+        q.party_mode = ai.effective_party_mode(snapshot) == BotAI::PartyMode::FreeOpenWorld ? "free" :
+            ai.effective_party_mode(snapshot) == BotAI::PartyMode::Orbit ? "orbit" : "controlled";
         q.map_id = snapshot.map_id();
         snapshot.position(q.pos_x, q.pos_y, q.pos_z);
         auto const verdict = AnimaHooks::QueryTickDecision(q);

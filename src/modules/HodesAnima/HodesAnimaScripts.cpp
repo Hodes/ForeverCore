@@ -530,6 +530,25 @@ void ExecutePendingEffect(HodesAnima::Runtime::PendingWorldEffect const& item)
     if (eff.kind == "plan_command")
     {
         std::string const& op = eff.str1;
+        if (!eff.str4.empty() && (op == "follow" || op == "travel_to_player" || op == "stay" || op == "free_mode" ||
+            op == "hold" || op == "resume" || op == "summon" || op == "set_party_mode" ||
+            op == "set_stance" || op == "set_follow_distance" || op == "set_formation" ||
+            op == "set_spacing" || op == "set_aoe" || op == "set_gather" ||
+            op == "native_order" || op == "set_role" || op == "set_loot" || op == "set_combat_strategy" || op == "set_crowd_control" || op == "set_dungeon_lead" || op == "set_focus_heal" || op == "set_gear_mode" || op == "set_spec" || op == "assign_marker" || op == "set_tank_marker" || op == "place_formation"))
+        {
+            bool traveling = false;
+            bool const ok = Playerbot::AnimaHooks::ApplyPlanControl(item.bot_guid, eff.str4, op, eff.str2, eff.num1, eff.flag2, traveling);
+            auto ev = MakePlayerNotice("plan.control_result", p);
+            ev.data_str.emplace_back("operation_id", eff.str3);
+            ev.data_int.emplace_back("ok", ok ? 1 : 0);
+            ev.data_int.emplace_back("traveling", traveling ? 1 : 0);
+            if (Player* caller = ObjectAccessor::FindPlayerByName(eff.str4))
+                ev.data_int.emplace_back("caller_guid", int64(caller->GetGUID().GetCounter()));
+            if (!ok)
+                ev.data_str.emplace_back("reason", "control_refused");
+            HodesAnima::Runtime::EmitWorldEvent(ev);
+            return;
+        }
         if (op == "move_to_player" || op == "follow")
         {
             Player* target = !eff.str2.empty() ? ObjectAccessor::FindPlayerByName(eff.str2) : nullptr;

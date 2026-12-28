@@ -1,6 +1,20 @@
 #include "PlayerbotAnimaHooks.h"
 
 #include <atomic>
+#include <cmath>
+#include "Bot/BotAI.h"
+#include "Bot/BotCommandParser.h"
+#include "Bot/BotBridgeHodesExt.h"
+#include "Bot/BotRegistry.h"
+#include "Services.h"
+#include "Fleet/OwnerRegistry.h"
+#include "Fleet/BotPopulationManager.h"
+#include <algorithm>
+#include "ObjectAccessor.h"
+#include "Player.h"
+#include "Map.h"
+#include "MotionMaster.h"
+#include "GameTime.h"
 
 namespace Playerbot::AnimaHooks {
 
@@ -235,6 +249,153 @@ bool IsBotPlayer(uint64 bot_guid)
 {
     if (IsBotPlayerFn fn = g_isBotPlayerHook.load(std::memory_order_acquire))
         return fn(bot_guid);
+    return false;
+}
+
+bool ApplyPlanControl(uint64 bot_guid, std::string const& caller, std::string const& op,
+                      std::string const& value, float distance, bool enabled, bool& traveling)
+{
+    traveling = false;
+    Player* bot = ObjectAccessor::FindPlayer(ObjectGuid::Create<HighGuid::Player>(bot_guid));
+    Player* sender = ObjectAccessor::FindPlayerByName(caller);
+    if (!bot || !sender || !BotCommandParser::ControlsForGroupOrder(sender, bot))
+        return false;
+    BotAI* ai = Services::Registry().ai(bot_guid);
+    if (!ai)
+        return false;
+    auto order = [&](std::string const& command)
+    {
+        return BotCommandParser::DispatchSingle(sender, bot, command, "anima-plan");
+    };
+    if (op == "set_party_mode" || op == "free_mode" || op == "resume")
+    {
+        std::string detail;
+        bool clear = false;
+        if (op != "set_party_mode" || value == "free")
+            return BridgeHodesExt::RunPartyFree(bot, ai, detail, clear).empty();
+        if (value == "orbit")
+            return BridgeHodesExt::RunPartyOrbit(bot, ai, detail, clear).empty();
+        if (value != "controlled")
+            return false;
+        ai->set_party_mode(BotAI::PartyMode::Controlled, true);
+        return true;
+    }
+    if (op == "follow" || op == "travel_to_player")
+    {
+        if (!value.empty() && value != caller)
+            return false;
+        if (bot->GetMap() && sender->GetMap() && !bot->GetMap()->Instanceable() && !sender->GetMap()->Instanceable() &&
+            (sender->GetMap() != bot->GetMap() || bot->GetDistance(sender) > 80.0f))
+        {
+            BridgeHodesExt::StartManualTravel(bot, sender, ai, sender->GetMapId(), sender->GetPositionX(),
+                sender->GetPositionY(), sender->GetPositionZ(), true);
+            traveling = true;
+            return true;
+        }
+        if (sender->GetMap() != bot->GetMap())
+            return false;
+        if (op == "travel_to_player")
+        {
+            if (!bot->IsAlive() || bot->IsInCombat())
+                return false;
+            std::string detail;
+            bool clear = false;
+            if (!BridgeHodesExt::RunPartyFree(bot, ai, detail, clear).empty())
+                return false;
+            ai->clear_manual_travel();
+            bot->GetMotionMaster()->MovePoint(0, sender->GetPositionX(), sender->GetPositionY(), sender->GetPositionZ());
+            return true;
+        }
+        if (!order("follow"))
+            return false;
+        ai->set_party_mode(BotAI::PartyMode::Controlled, true);
+        ai->clear_manual_travel();
+        return true;
+    }
+    if (op == "summon")
+    {
+        if (sender->IsInCombat() || !Services::Population().BringToOwner(sender, bot, "summon order").empty())
+            return false;
+        ai->clear_manual_travel();
+        ai->set_party_mode(BotAI::PartyMode::Controlled, true);
+        ai->enter_manual(BotAI::OwnerCommand::Follow, sender->GetGUID(), GameTime::GetGameTimeMS());
+        ai->set_last_owner_name(sender->GetName());
+        return true;
+    }
+    if (op == "stay" || op == "hold")
+    {
+        ai->clear_manual_travel();
+        return order(op) && ai->owner_command() == (op == "stay" ? BotAI::OwnerCommand::Stay : BotAI::OwnerCommand::Hold);
+    }
+    if (op == "set_stance" && (value == "passive" || value == "defensive" || value == "aggressive"))
+    {
+        auto const expected = value == "passive" ? BotAI::OwnerStance::NoFight :
+            value == "aggressive" ? BotAI::OwnerStance::Aggressive : BotAI::OwnerStance::Passive;
+        return order(value) && ai->owner_stance() == expected;
+    }
+    if (op == "set_follow_distance" && std::isfinite(distance) && distance >= 2.0f && distance <= 20.0f)
+        return order("distance " + std::to_string(int(std::lround(distance)))) && ai->follow_distance() == distance;
+    if (op == "set_formation" && (value == "circle" || value == "arrow" || value == "line" || value == "none"))
+        return order("formation " + value) && ai->formation_type() == ParseFormationType(value.c_str());
+    if (op == "set_spacing" && (value == "tight" || value == "close" || value == "spread"))
+    {
+        FormationSpacing expected;
+        return ParseFormationSpacing(value.c_str(), expected) && order("spacing " + value) && ai->formation_spacing() == expected;
+    }
+    if (op == "set_aoe" || op == "set_gather")
+        return order(std::string(op == "set_aoe" ? "aoe " : "gather ") + (enabled ? "on" : "off")) &&
+            (op == "set_aoe" ? !ai->aoe_denied() : ai->gather_ordered()) == enabled;
+    if (op == "set_role" && (value == "tank" || value == "healer" || value == "dps" || value == "clear"))
+    {
+        Role const expected = value == "tank" ? Role::Tank : value == "healer" ? Role::Healer :
+            value == "dps" ? Role::Dps : Role::Unknown;
+        return order("setrole " + value) && ai->role_override() == expected;
+    }
+    if (op == "set_loot" && (value == "all" || value == "normal"))
+        return order(value == "all" ? "loot all" : "loot") && ai->loot_all() == (value == "all");
+    if (op == "set_combat_strategy" && (value == "max dps" || value == "save mana" || value == "normal"))
+        return order(value) && ai->tactic_burn() == (value == "max dps") && ai->tactic_save_mana() == (value == "save mana");
+    if (op == "set_crowd_control")
+        return BotCommandParser::ApplyCcOrder(sender, enabled ? "crowdcontrol on" : "crowdcontrol off", "anima-plan");
+    if (op == "set_dungeon_lead" && (value == "on" || value == "pause" || value == "off"))
+        return BotCommandParser::ApplyLeadOrder(sender, "lead " + value, "anima-plan");
+    bool const words = !value.empty() && value.size() <= 60 && std::all_of(value.begin(), value.end(), [](unsigned char c)
+    {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == ' ';
+    });
+    if (op == "set_focus_heal" && words)
+        return order("focus heal " + value);
+    if (op == "set_spec" || op == "set_gear_mode")
+    {
+        if (!Services::Owners().GetOwner(bot_guid).account_id)
+            return false;
+        if (op == "set_spec" && words)
+            return order("setspec " + value);
+        if (op == "set_gear_mode" && (value == "match" || value == "best" || value == "t1" || value == "t2" || value == "t3"))
+            return order("gear " + value);
+        return false;
+    }
+    bool const marker = value == "star" || value == "circle" || value == "diamond" || value == "triangle" ||
+        value == "moon" || value == "square" || value == "cross" || value == "skull" || value == "clear";
+    if (op == "assign_marker" && marker)
+        return order(value == "clear" ? "assign clear " + bot->GetName() : "assign " + bot->GetName() + " " + value);
+    if (op == "set_tank_marker" && marker)
+        return order("tank " + bot->GetName() + " " + value);
+    if (op == "place_formation" && (value == "close" || value == "circle" || value == "arc" || value == "spread" ||
+        value == "line" || value == "column" || value == "spear" || value == "arrow"))
+        return BotCommandParser::ApplyPlaceOrder(sender, "place " + value + " normal here " + bot->GetName(), "anima-plan");
+    if (op == "native_order")
+    {
+        if (value == "ignore clear")
+            return BotCommandParser::ApplyIgnoreOrder(sender, value, "anima-plan");
+        if (value == "place follow")
+            return BotCommandParser::ApplyPlaceOrder(sender, value + " " + bot->GetName(), "anima-plan");
+        static constexpr std::string_view commands[] = { "attack", "pull", "pull back", "fallback", "rally here", "release",
+            "flee", "repair", "sell grey", "equip upgrades", "mount", "dismount", "sit", "stand", "reset", "leave",
+            "set main tank", "clear tanks" };
+        if (std::find(std::begin(commands), std::end(commands), value) != std::end(commands))
+            return order(value);
+    }
     return false;
 }
 

@@ -491,7 +491,8 @@ local function SendDistance(silent)
     -- group), and the bots there are not companions anyway.
     if silent then
         local okI, inInstance, kind = pcall(IsInInstance)
-        if okI and inInstance and (kind == "pvp" or kind == "arena") then return end
+        -- In the living world each bot keeps its own server-side preferences.
+        if not okI or not inInstance or kind == "pvp" or kind == "arena" then return end
     end
     if silent then distSilentUntil = Now() + 3 end
     distLastSend = Now()
@@ -2230,7 +2231,8 @@ distFrame:SetScript("OnUpdate", function(self, elapsed)
         -- As "stance ...": it sets the stance only. A plain "passive" also calls off an attack under way, so a bot joining just after
         -- you said "attack" called the whole group off (UBRS: the melee stood by you until you said it again).
         local okI, inInstance = pcall(IsInInstance)
-        if GroupSize() > 0 and (ForeverBotsDB.stance or (okI and inInstance)) then
+        -- Automatic roster/zone refresh must not overwrite individual decisions in open world.
+        if GroupSize() > 0 and okI and inInstance then
             Auto(GroupOrder, Cmd.STANCE_RESEND[Cmd.StanceKey()])
         end
         RefreshStance()

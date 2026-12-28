@@ -835,6 +835,8 @@ bool SafeOrder(std::string const& raw, std::string& norm, std::string& why)
         // and ike3's tactics.
         "pull", "pull back", "pullback", "fall back", "fallback", "back", "rally here", "spread", "spread out", "spaced out", "stack",
         "tight", "close", "max dps", "save mana", "normal",
+        "aoe on", "aoe off", "gather on", "gather off", "setrole tank", "setrole healer", "setrole dps", "setrole clear",
+        "reset", "leave",
     };
     for (std::string_view w : kExact)
         if (norm == w)
@@ -844,7 +846,7 @@ bool SafeOrder(std::string const& raw, std::string& norm, std::string& why)
     // "formation circle", "spacing tight", "distance 10" set how the group stands (BotCommandParser OrderFormation / OrderDistance).
     // "tactics lucifron: adds first, no aoe" keeps the player's plan for a raid boss (Raid/BossTactics.h).
     static constexpr std::string_view kWithArgs[] = { "use ", "drop quest ", "equip ", "craft ", "formation ", "spacing ", "distance ",
-                                                      "follow distance ", "tactics " };
+                                                      "follow distance ", "tactics ", "focus heal " };
     for (std::string_view w : kWithArgs)
         if (norm.size() > w.size() && norm.compare(0, w.size(), w) == 0)
             return true;

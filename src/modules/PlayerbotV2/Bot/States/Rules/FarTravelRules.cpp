@@ -220,6 +220,38 @@ bool FarSameMapTravelFire(BotSnapshotView const& s, BotAI& ai,
                                                   "idle:far_same_map_travel", now_ms);
 }
 
+// Explicit travel has priority over optional quest offers and training.
+// The same navigator still owns flights, bridges, boats and bounded walking.
+bool ManualTravelGate(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const&, uint32)
+{
+    return ai.manual_travel().set && s.current_objective_poi().valid && s.is_alive() &&
+        !s.in_combat() && !s.is_casting() && !s.is_in_instance() && !s.is_in_dungeon() &&
+        !s.in_battleground() && !s.on_transport() && !s.raw().movement.is_in_taxi &&
+        !s.is_rooted() && !s.is_stunned() && !Classic::RecoverBeforeWalking(s);
+}
+
+bool ManualTravelFire(BotSnapshotView const& s, BotAI& ai, GroupSnapshotView const& g,
+                      BotIntentEmitter& emit, uint32 now_ms)
+{
+    auto const& poi = s.current_objective_poi();
+    float bx, by, bz;
+    s.position(bx, by, bz);
+    if (poi.map_id == s.map_id())
+    {
+        float const gap = std::hypot(poi.x - bx, poi.y - by);
+        // A full path can route around the walls of an inn; short straight
+        // chunks may land on a disconnected polygon on the wrong side.
+        if (ai.travel_wait_bypassed() && gap <= 250.f && !SameMapGoalNeedsBridge(s) && s.path_blocked_count() < 3)
+        {
+            emit.move_to(poi.x, poi.y, poi.z, true);
+            ai.set_last_rule_fired("idle:manual_travel");
+            return true;
+        }
+        return FarSameMapTravelFire(s, ai, g, emit, now_ms);
+    }
+    return DriveTravelPlanTo(s, ai, emit, bx, by, bz, poi.map_id, poi.x, poi.y, poi.z, false);
+}
+
 // ---------- idle:transport_ride ----------
 // Owns the bot while it rides a ship / zeppelin (any type-15 transport) or a
 // tram car on a planned same-map Ship leg. Aboard, the bot must not run its
@@ -351,6 +383,14 @@ void RegisterFarTravelRules(IdleRuleRegistry& r)
         rule.priority = 1001;
         rule.gate     = &TransportRideGate;
         rule.fire     = &TransportRideFire;
+        r.register_rule(std::move(rule));
+    }
+    {
+        IdleRule rule;
+        rule.name     = "idle:manual_travel";
+        rule.priority = 706;
+        rule.gate     = &ManualTravelGate;
+        rule.fire     = &ManualTravelFire;
         r.register_rule(std::move(rule));
     }
     {
