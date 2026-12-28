@@ -2071,6 +2071,472 @@ struct SoloFleeClock
 std::mutex g_solo_flee_mu;
 std::unordered_map<uint64, SoloFleeClock> g_solo_flee;
 
+// ---- ADR-014A: generic combat.tick executor & safe 12-angle flee primitive ----
+struct AnimaHpTracker
+{
+    int32 last_hp = 100;
+    uint32 last_ms = 0;
+    float loss_pct_per_sec = 0.0f;
+};
+
+struct AnimaFleeState
+{
+    bool active = false;
+    bool has_dest = false;
+    uint32 start_ms = 0, calm_since_ms = 0, last_end_ms = 0, last_tool_ms = 0, last_seen_ms = 0;
+    uint32 commit_ms = 12000u, cooldown_ms = 20000u;
+    float dist_yd = 45.0f, min_clearance_yd = 18.0f;
+    bool prefer_hub = true, use_escape_tools = true;
+    uint8 tools = 0;
+    float dx = 0.f, dy = 0.f, dz = 0.f;
+    float px = 0.f, py = 0.f;
+    uint32 progress_ms = 0;
+};
+
+std::mutex g_anima_combat_mu;
+std::unordered_map<uint64, AnimaHpTracker> g_anima_hp;
+std::unordered_map<uint64, AnimaFleeState> g_anima_flee;
+std::unordered_map<uint64, uint32> g_anima_under_attack_cd;
+
+std::string AnimaClassSlug(uint8 cls)
+{
+    switch (cls)
+    {
+        case CLASS_WARRIOR: return "warrior";
+        case CLASS_PALADIN: return "paladin";
+        case CLASS_HUNTER:  return "hunter";
+        case CLASS_ROGUE:   return "rogue";
+        case CLASS_PRIEST:  return "priest";
+        case CLASS_SHAMAN:  return "shaman";
+        case CLASS_MAGE:    return "mage";
+        case CLASS_WARLOCK: return "warlock";
+        case CLASS_DRUID:   return "druid";
+        default:            return "unknown";
+    }
+}
+
+float PointToSegmentDistSq(float px, float py, float ax, float ay, float bx, float by)
+{
+    float const abx = bx - ax, aby = by - ay;
+    float const len2 = abx * abx + aby * aby;
+    float t = 0.0f;
+    if (len2 > 0.0001f)
+        t = std::clamp(((px - ax) * abx + (py - ay) * aby) / len2, 0.0f, 1.0f);
+    float const cx = ax + t * abx, cy = ay + t * aby;
+    float const dx = px - cx, dy = py - cy;
+    return dx * dx + dy * dy;
+}
+
+float MinEnemyClearanceSq(BotSnapshotView const& s, float ax, float ay, float bx, float by)
+{
+    float best = 99999.0f;
+    for (NearbyUnit const& e : s.nearby_enemies())
+    {
+        if (e.hp <= 0) continue;
+        float const ex0 = e.x - ax, ey0 = e.y - ay;
+        if (ex0 * ex0 + ey0 * ey0 < 6.0f * 6.0f) continue; // already in melee
+        float const d2 = PointToSegmentDistSq(e.x, e.y, ax, ay, bx, by);
+        if (d2 < best) best = d2;
+    }
+    return best;
+}
+
+void PickSafeFleeDestination(BotSnapshotView const& s, float bx, float by, float bz,
+                             float ax, float ay, float dist_yd, float min_clearance_yd,
+                             bool prefer_hub, float& out_x, float& out_y, float& out_z,
+                             char const*& out_kind)
+{
+    float const min_clear_sq = min_clearance_yd * min_clearance_yd;
+    auto ahead = [&](float x, float y) {
+        float const vx = x - bx, vy = y - by, vl = std::sqrt(vx * vx + vy * vy);
+        return vl > 8.f && (vx * ax + vy * ay) / vl >= 0.25f;
+    };
+
+    if (prefer_hub)
+    {
+        constexpr uint32 kTownMask = uint32(UNIT_NPC_FLAG_VENDOR) | uint32(UNIT_NPC_FLAG_FLIGHTMASTER) |
+                                     uint32(UNIT_NPC_FLAG_INNKEEPER) | uint32(UNIT_NPC_FLAG_REPAIR);
+        for (NearbyUnit const& f : s.raw().combat.nearby_friends)
+        {
+            if ((f.npc_flags & kTownMask) == 0 || f.hp <= 0) continue;
+            float const fx = f.x - bx, fy = f.y - by;
+            if (fx * fx + fy * fy > 150.f * 150.f || !ahead(f.x, f.y)) continue;
+            if (MinEnemyClearanceSq(s, bx, by, f.x, f.y) >= min_clear_sq)
+            {
+                out_x = f.x; out_y = f.y; out_z = f.z; out_kind = "town_npc";
+                return;
+            }
+        }
+        if (auto const* hub = Services::Hubs().GetNearestQuestHub(s.raw()))
+        {
+            if (hub->mapId == s.map_id())
+            {
+                float const hx = hub->location.GetPositionX(), hy = hub->location.GetPositionY();
+                float const fx = hx - bx, fy = hy - by;
+                if (fx * fx + fy * fy <= 250.f * 250.f && ahead(hx, hy) &&
+                    MinEnemyClearanceSq(s, bx, by, hx, hy) >= min_clear_sq)
+                {
+                    out_x = hx; out_y = hy; out_z = hub->location.GetPositionZ(); out_kind = "hub";
+                    return;
+                }
+            }
+        }
+    }
+
+    static constexpr float kAnglesDeg[] = {
+        0.f, 25.f, -25.f, 50.f, -50.f, 75.f, -75.f, 100.f, -100.f, 130.f, -130.f, 155.f
+    };
+    float const base_ang = std::atan2(ay, ax);
+    float best_score = -1.0f;
+    out_x = bx + ax * dist_yd;
+    out_y = by + ay * dist_yd;
+    out_z = bz;
+    out_kind = "away_fan";
+
+    for (float deg : kAnglesDeg)
+    {
+        float const ang = base_ang + deg * 0.0174532925f;
+        float const cx = bx + std::cos(ang) * dist_yd;
+        float const cy = by + std::sin(ang) * dist_yd;
+        float const clear_yd = std::sqrt(MinEnemyClearanceSq(s, bx, by, cx, cy));
+        float const align = 1.0f - (std::fabs(deg) / 180.0f);
+        float const score = std::min(clear_yd, 40.0f) + align * 4.0f;
+        if (score > best_score)
+        {
+            best_score = score;
+            out_x = cx;
+            out_y = cy;
+            out_z = bz;
+        }
+    }
+}
+
+void ExecuteAnimaCombatEffects(BotSnapshotView const& s, GroupSnapshotView const& g, BotIntentEmitter& emit,
+                               std::vector<AnimaHooks::ActionEffectData> const& effects)
+{
+    for (auto const& eff : effects)
+    {
+        if (eff.kind == "queue_moment")
+        {
+            bool moments_on = false;
+            bool const queued = AnimaHooks::QueueMomentBridge(
+                s.guid().GetCounter(), eff.str1, eff.str2, eff.str3, moments_on);
+            if (!queued && !moments_on && eff.flag1 && !eff.str3.empty())
+            {
+                if (g.exists())
+                    emit.say(eff.str3);
+                else
+                    emit.say_world(eff.str3);
+            }
+        }
+        else if (eff.kind == "emote" && !eff.str1.empty())
+        {
+            emit.emote_text(eff.str1);
+        }
+        else if (eff.kind == "chat" && !eff.str2.empty())
+        {
+            if (eff.str1 == "party" && g.exists())
+                emit.say(eff.str2);
+            else if (eff.str1 == "whisper" && !eff.str3.empty())
+                emit.whisper(eff.str3, eff.str2);
+            else if (eff.str1 == "yell")
+                emit.yell_world(eff.str2);
+            else
+                emit.say_world(eff.str2);
+        }
+        else if (eff.kind == "cast_spell" && eff.uint2 > 0 && s.knows_spell(eff.uint2) && s.is_ready(eff.uint2))
+        {
+            emit.cast(eff.uint2, eff.uint1 > 0 ? ObjectGuid::Create<HighGuid::Player>(eff.uint1) : s.guid());
+        }
+        else if (eff.kind == "stop_attack")
+        {
+            emit.stop_attack();
+        }
+    }
+}
+
+bool AnimaCombatTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView const& g, BotIntentEmitter& emit,
+                     bool survival_item_used)
+{
+    if (!s.is_alive() || s.is_in_instance() || s.in_battleground() || s.is_mounted() || s.is_stunned() || s.is_rooted())
+        return false;
+
+    uint32 const now = s.published_at_ms();
+    uint64 const key = s.guid().GetCounter();
+
+    // Update lightweight HP loss rate tracker
+    float hp_loss_pct_s = 0.0f;
+    {
+        std::lock_guard<std::mutex> lk(g_anima_combat_mu);
+        if (g_anima_hp.size() > 1024)
+            g_anima_hp.clear();
+        AnimaHpTracker& ht = g_anima_hp[key];
+        if (ht.last_ms != 0 && now > ht.last_ms)
+        {
+            uint32 const dt = now - ht.last_ms;
+            if (dt >= 400u)
+            {
+                if (ht.last_hp > s.hp_pct())
+                {
+                    float const inst = float(ht.last_hp - s.hp_pct()) / (float(dt) / 1000.0f);
+                    ht.loss_pct_per_sec = ht.loss_pct_per_sec * 0.4f + inst * 0.6f;
+                }
+                else
+                {
+                    ht.loss_pct_per_sec *= 0.5f;
+                }
+                ht.last_hp = s.hp_pct();
+                ht.last_ms = now;
+            }
+        }
+        else
+        {
+            ht.last_hp = s.hp_pct();
+            ht.last_ms = now;
+        }
+        hp_loss_pct_s = ht.loss_pct_per_sec;
+    }
+
+    float bx, by, bz;
+    s.position(bx, by, bz);
+    NearbyUnit const* nearest = nullptr;
+    float nearest_d2 = 0.f, cx = 0.f, cy = 0.f;
+    constexpr float kNear25Sq = 25.f * 25.f;
+    uint32 n = 0, n_melee = 0, n_immune = 0;
+    int32 max_hp_pct = 0;
+    bool any_player = false, any_near25 = false;
+    for (NearbyUnit const& u : s.attackers())
+    {
+        if (u.hp <= 0) continue;
+        if (u.is_player) { any_player = true; continue; }
+        float const ddx = u.x - bx, ddy = u.y - by, d2 = ddx * ddx + ddy * ddy;
+        ++n; cx += u.x; cy += u.y;
+        if (u.damage_immune) ++n_immune;
+        if (d2 <= 9.f * 9.f) ++n_melee;
+        if (d2 <= kNear25Sq) any_near25 = true;
+        if (!nearest || d2 < nearest_d2) { nearest = &u; nearest_d2 = d2; }
+        int32 const p = u.max_hp > 0 ? int32((int64(u.hp) * 100) / u.max_hp) : 100;
+        max_hp_pct = std::max(max_hp_pct, p);
+    }
+
+    // Edge-triggered combat.under_attack event
+    if ((n > 0 || any_player) && AnimaHooks::HasActiveHook("combat.under_attack"))
+    {
+        bool fire = false;
+        {
+            std::lock_guard<std::mutex> lk(g_anima_combat_mu);
+            uint32& last = g_anima_under_attack_cd[key];
+            if (last == 0 || now - last >= 15000u)
+            {
+                last = now ? now : 1u;
+                fire = true;
+            }
+        }
+        if (fire)
+        {
+            AnimaHooks::WorldEventNotice ev;
+            ev.event_name = "combat.under_attack";
+            ev.bot_guid = key;
+            ev.bot_name = s.name();
+            ev.bot_class = AnimaClassSlug(s.cls());
+            ev.level = s.level();
+            ev.hp_pct = s.hp_pct();
+            ev.mana_pct = s.power_pct(POWER_MANA);
+            ev.in_combat = true;
+            ev.in_group = s.in_group() || g.exists();
+            ev.is_bot = true;
+            ev.data_int.emplace_back("attackers", int64(n));
+            ev.data_int.emplace_back("is_pvp", any_player ? 1 : 0);
+            AnimaHooks::NotifyWorldEvent(ev);
+        }
+    }
+
+    AnimaFleeState snap;
+    bool has_active_flee = false;
+    {
+        std::lock_guard<std::mutex> lk(g_anima_combat_mu);
+        if (auto it = g_anima_flee.find(key); it != g_anima_flee.end())
+        {
+            it->second.last_seen_ms = now;
+            snap = it->second;
+            has_active_flee = snap.active;
+        }
+    }
+
+    bool const hook_active = AnimaHooks::HasActiveHook("combat.tick");
+    if (!has_active_flee && !hook_active)
+        return false;
+
+    if (any_player && has_active_flee)
+    {
+        std::lock_guard<std::mutex> lk(g_anima_combat_mu);
+        g_anima_flee[key].active = false;
+        g_anima_flee[key].last_end_ms = now;
+        return false;
+    }
+
+    if (!has_active_flee)
+    {
+        if (n == 0 || any_player)
+            return false;
+        if (snap.last_end_ms != 0 && now - snap.last_end_ms < snap.cooldown_ms)
+            return false;
+
+        uint32 const caps = AnimaHooks::RequiredCapabilities("combat.tick");
+        AnimaHooks::TickQuery q;
+        q.hook_name = "combat.tick";
+        q.bot_guid = key;
+        q.bot_name = s.name();
+        q.bot_class = AnimaClassSlug(s.cls());
+        q.spec = s.spec();
+        q.level = s.level();
+        q.hp_pct = s.hp_pct();
+        q.mana_pct = s.power_pct(POWER_MANA);
+        q.in_combat = true;
+        q.is_moving = s.is_moving();
+        q.is_mounted = s.is_mounted();
+        q.in_instance = false;
+        q.in_group = s.in_group() || g.exists();
+        q.attackers_count = n;
+        q.in_pvp = any_player;
+        if (caps & AnimaHooks::Cap_CombatMetrics)
+        {
+            q.metrics.melee_attackers = n_melee;
+            q.metrics.nearby_hostiles_count = uint32(s.nearby_enemies().size());
+            q.metrics.damage_immune_attackers = n_immune;
+            q.metrics.max_victim_hp_pct = max_hp_pct;
+            q.metrics.hp_loss_pct_per_sec = hp_loss_pct_s;
+            q.metrics.time_to_die_s = (hp_loss_pct_s > 0.1f) ? (float(s.hp_pct()) / hp_loss_pct_s) : 999.0f;
+            q.metrics.survival_item_used = survival_item_used;
+        }
+
+        auto const verdict = AnimaHooks::QueryTickDecision(q);
+        if (!verdict.effects.empty())
+            ExecuteAnimaCombatEffects(s, g, emit, verdict.effects);
+
+        if (verdict.kind != AnimaHooks::DecisionKind::Intent || verdict.directive != "flee_safe")
+            return false;
+
+        snap.active = true;
+        snap.has_dest = false;
+        snap.start_ms = now ? now : 1u;
+        snap.calm_since_ms = 0;
+        snap.tools = 0;
+        snap.last_tool_ms = 0;
+        snap.dist_yd = std::clamp(verdict.distance_yd, 15.0f, 80.0f);
+        snap.min_clearance_yd = std::clamp(verdict.min_clearance_yd, 0.0f, 40.0f);
+        snap.prefer_hub = verdict.prefer_hub;
+        snap.use_escape_tools = verdict.use_escape_tools;
+        snap.commit_ms = std::clamp(verdict.commit_ms, 2000u, 30000u);
+        snap.cooldown_ms = std::clamp(verdict.cooldown_ms, 5000u, 60000u);
+        snap.px = bx;
+        snap.py = by;
+        snap.progress_ms = snap.start_ms;
+        TC_LOG_INFO("playerbot.v2", "[anima_flee] {} starts reason={} hp={}% attackers={} ttd={:.1f}s",
+                    s.name(), verdict.reason, s.hp_pct(), n,
+                    (hp_loss_pct_s > 0.1f) ? (float(s.hp_pct()) / hp_loss_pct_s) : 999.0f);
+        if (!s.pet_guid().IsEmpty())
+            emit.pet_set_command_state(1 /*COMMAND_FOLLOW*/);
+    }
+    else
+    {
+        uint32 const ran = now - snap.start_ms;
+        if (any_near25) snap.calm_since_ms = 0;
+        else if (snap.calm_since_ms == 0) snap.calm_since_ms = now ? now : 1u;
+        bool calm_done = ran >= 3000u && snap.calm_since_ms != 0 && now - snap.calm_since_ms >= 4000u;
+        if (ran >= snap.commit_ms) calm_done = true;
+
+        bool cornered = false;
+        if ((bx - snap.px) * (bx - snap.px) + (by - snap.py) * (by - snap.py) >= 2.f * 2.f)
+        {
+            snap.px = bx; snap.py = by; snap.progress_ms = now;
+        }
+        else if (any_near25 && now - snap.progress_ms >= 2500u && !(s.cls() == CLASS_HUNTER && s.has_aura(5384)))
+        {
+            cornered = calm_done = true;
+        }
+        if (calm_done)
+        {
+            {
+                std::lock_guard<std::mutex> lk(g_anima_combat_mu);
+                AnimaFleeState& c = g_anima_flee[key];
+                c.active = false;
+                c.last_end_ms = now;
+                c.cooldown_ms = snap.cooldown_ms;
+            }
+            TC_LOG_INFO("playerbot.v2", "[anima_flee] {} ends after {:.1f}s hp={}%{}",
+                        s.name(), ran / 1000.f, s.hp_pct(), cornered ? " (cornered)" : "");
+            return false;
+        }
+    }
+
+    if (s.cls() == CLASS_HUNTER && s.has_aura(5384))
+    {
+        std::lock_guard<std::mutex> lk(g_anima_combat_mu);
+        g_anima_flee[key] = snap;
+        ai.set_last_rule_fired("combat:anima_flee_feign");
+        return true;
+    }
+
+    bool cast_this_tick = false;
+    if (snap.use_escape_tools && n > 0 && s.can_cast() && snap.tools < 3 &&
+        (snap.last_tool_ms == 0 || now - snap.last_tool_ms >= 1200u))
+    {
+        struct Tool { uint8 cls; uint32 spell; float near_yd; bool on_nearest; uint32 skip_aura; };
+        static constexpr Tool kTools[] = {
+            { CLASS_HUNTER,  5384, 0.f,  false, 0    },
+            { CLASS_HUNTER,   781, 8.f,  false, 0    },
+            { CLASS_MAGE,     122, 9.f,  false, 0    },
+            { CLASS_PRIEST,    17, 0.f,  false, 6788 },
+            { CLASS_PRIEST,  8122, 8.f,  false, 0    },
+            { CLASS_PRIEST,   586, 0.f,  false, 0    },
+            { CLASS_WARLOCK, 6789, 28.f, true,  0    },
+            { CLASS_ROGUE,   1856, 0.f,  false, 0    },
+            { CLASS_ROGUE,   2983, 0.f,  false, 0    },
+            { CLASS_WARRIOR, 5246, 9.f,  false, 0    },
+            { CLASS_DRUID,  22812, 0.f,  false, 0    },
+            { CLASS_PALADIN,  853, 10.f, true,  0    },
+        };
+        for (Tool const& t : kTools)
+        {
+            if (t.cls != s.cls() || !s.knows_spell(t.spell) || !s.is_ready(t.spell)) continue;
+            if (t.skip_aura && s.has_aura(t.skip_aura)) continue;
+            if (t.near_yd > 0.f && !(nearest && nearest_d2 <= t.near_yd * t.near_yd)) continue;
+            if (!emit.cast(t.spell, t.on_nearest ? nearest->guid : ObjectGuid::Empty)) continue;
+            snap.tools++;
+            snap.last_tool_ms = now;
+            cast_this_tick = true;
+            break;
+        }
+    }
+
+    if (!snap.has_dest || (snap.dx - bx) * (snap.dx - bx) + (snap.dy - by) * (snap.dy - by) < 3.f * 3.f)
+    {
+        float ax = 0.f, ay = 1.f;
+        if (n > 0)
+        {
+            ax = bx - cx / n; ay = by - cy / n;
+            float const al = std::sqrt(ax * ax + ay * ay);
+            if (al > 0.01f) { ax /= al; ay /= al; } else { ax = 0.f; ay = 1.f; }
+        }
+        char const* kind = "away_fan";
+        PickSafeFleeDestination(s, bx, by, bz, ax, ay, snap.dist_yd, snap.min_clearance_yd,
+                                snap.prefer_hub, snap.dx, snap.dy, snap.dz, kind);
+        snap.has_dest = true;
+        TC_LOG_INFO("playerbot.v2", "[anima_flee] {} picks {} ({:.0f},{:.0f})", s.name(), kind, snap.dx, snap.dy);
+    }
+
+    if (!s.victim().IsEmpty())
+        emit.stop_attack();
+    emit.move_to(snap.dx, snap.dy, snap.dz, /*run*/ true);
+    ai.set_last_rule_fired(cast_this_tick ? "combat:anima_flee_tool" : "combat:anima_flee_safe");
+    {
+        std::lock_guard<std::mutex> lk(g_anima_combat_mu);
+        g_anima_flee[key] = snap;
+    }
+    return true;
+}
+
 bool SoloFleeTick(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView const& g, BotIntentEmitter& emit,
                   bool survival_item_used)
 {
@@ -3212,6 +3678,10 @@ void DispatchInCombat(BotAI& ai,
             }
         }
     }
+
+    // ADR-014A: generic combat.tick (Python-First tactical flee with 12-angle clearance & event callouts).
+    if (AnimaCombatTick(ai, snapshot, group, emit, survival_item_used))
+        return;
 
     // Solo low-HP run-away (escape tools, then a run from the attackers; SoloFleeTick above).
     if (SoloFleeTick(ai, snapshot, group, emit, survival_item_used))

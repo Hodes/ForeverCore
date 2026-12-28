@@ -7,6 +7,7 @@
 #include "Bot/BotAI.h"
 #include "Bot/BotSnapshotView.h"
 #include "Bot/BotIntentEmitter.h"
+#include "Api/PlayerbotAnimaHooks.h"
 #include "Bot/BotTextMgr.h"
 #include "Bot/Quest/CompanionQuest.h"   // CompanionQuest::QuestLabel ([quest] log lines)
 #include "Group/GroupSnapshot.h"
@@ -130,6 +131,42 @@ void DispatchInGroup(BotAI& ai,
                      BotIntentEmitter& emit)
 {
     if (!group.exists()) return;
+
+    // ADR-014A: generic group.tick hook (zero-cost when unsubscribed).
+    if (AnimaHooks::HasActiveHook("group.tick"))
+    {
+        AnimaHooks::TickQuery q;
+        q.hook_name = "group.tick";
+        q.bot_guid = snapshot.guid().GetCounter();
+        q.bot_name = snapshot.name();
+        q.level = snapshot.level();
+        q.hp_pct = snapshot.hp_pct();
+        q.mana_pct = snapshot.power_pct(POWER_MANA);
+        q.in_combat = snapshot.in_combat();
+        q.is_moving = snapshot.is_moving();
+        q.in_instance = snapshot.is_in_instance();
+        q.in_group = true;
+        auto const verdict = AnimaHooks::QueryTickDecision(q);
+        for (auto const& eff : verdict.effects)
+        {
+            if (eff.kind == "queue_moment")
+            {
+                bool moments_on = false;
+                bool const queued = AnimaHooks::QueueMomentBridge(q.bot_guid, eff.str1, eff.str2, eff.str3, moments_on);
+                if (!queued && !moments_on && eff.flag1 && !eff.str3.empty())
+                    emit.say(eff.str3);
+            }
+            else if (eff.kind == "emote" && !eff.str1.empty())
+                emit.emote_text(eff.str1);
+            else if (eff.kind == "chat" && !eff.str2.empty())
+                emit.say(eff.str2);
+        }
+        if (verdict.kind == AnimaHooks::DecisionKind::Intent && verdict.suppress_native)
+        {
+            ai.set_last_rule_fired("ingroup:anima_override");
+            return;
+        }
+    }
 
     AnswerReadyCheck(ai, snapshot, group, emit);
 

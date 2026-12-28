@@ -13,6 +13,12 @@ std::atomic<SessionLifecycleFn> g_sessionLifecycleHook{ nullptr };
 std::atomic<BridgeEventRouteFn> g_bridgeEventRouteHook{ nullptr };
 std::atomic<BridgeReplyDrainFn> g_bridgeReplyDrainHook{ nullptr };
 std::atomic<BridgeTransportAliveFn> g_bridgeTransportAliveHook{ nullptr };
+std::atomic<HasActiveHookFn> g_hasActiveHook{ nullptr };
+std::atomic<RequiredCapabilitiesFn> g_requiredCapsHook{ nullptr };
+std::atomic<TickDecisionFn> g_tickDecisionHook{ nullptr };
+std::atomic<WorldEventFn> g_worldEventHook{ nullptr };
+std::atomic<QueueMomentBridgeFn> g_queueMomentBridgeHook{ nullptr };
+std::atomic<IsBotPlayerFn> g_isBotPlayerHook{ nullptr };
 }
 
 void RegisterSocialObserveHook(SocialObserveFn fn)
@@ -130,6 +136,93 @@ bool IsBridgeTransportAlive()
 {
     if (BridgeTransportAliveFn fn = g_bridgeTransportAliveHook.load(std::memory_order_acquire))
         return fn();
+    return false;
+}
+
+void RegisterHasActiveHook(HasActiveHookFn fn)
+{
+    g_hasActiveHook.store(fn, std::memory_order_release);
+}
+
+bool HasActiveHook(char const* hook_name)
+{
+    if (!hook_name || !*hook_name)
+        return false;
+    if (HasActiveHookFn fn = g_hasActiveHook.load(std::memory_order_acquire))
+        return fn(hook_name);
+    return false;
+}
+
+void RegisterRequiredCapabilitiesHook(RequiredCapabilitiesFn fn)
+{
+    g_requiredCapsHook.store(fn, std::memory_order_release);
+}
+
+uint32 RequiredCapabilities(char const* hook_name)
+{
+    if (!hook_name || !*hook_name)
+        return Cap_None;
+    if (RequiredCapabilitiesFn fn = g_requiredCapsHook.load(std::memory_order_acquire))
+        return fn(hook_name);
+    return Cap_None;
+}
+
+void RegisterTickDecisionHook(TickDecisionFn fn)
+{
+    g_tickDecisionHook.store(fn, std::memory_order_release);
+}
+
+bool HasTickDecisionHook()
+{
+    return g_tickDecisionHook.load(std::memory_order_acquire) != nullptr;
+}
+
+TickVerdict QueryTickDecision(TickQuery const& q)
+{
+    if (TickDecisionFn fn = g_tickDecisionHook.load(std::memory_order_acquire))
+        return fn(q);
+    return {};
+}
+
+void RegisterWorldEventHook(WorldEventFn fn)
+{
+    g_worldEventHook.store(fn, std::memory_order_release);
+}
+
+bool HasWorldEventHook()
+{
+    return g_worldEventHook.load(std::memory_order_acquire) != nullptr;
+}
+
+void NotifyWorldEvent(WorldEventNotice const& ev)
+{
+    if (WorldEventFn fn = g_worldEventHook.load(std::memory_order_acquire))
+        fn(ev);
+}
+
+void RegisterQueueMomentBridgeHook(QueueMomentBridgeFn fn)
+{
+    g_queueMomentBridgeHook.store(fn, std::memory_order_release);
+}
+
+bool QueueMomentBridge(uint64 bot_guid, std::string const& what, std::string const& detail,
+                       std::string const& example, bool& out_moments_on)
+{
+    out_moments_on = false;
+    if (QueueMomentBridgeFn fn = g_queueMomentBridgeHook.load(std::memory_order_acquire))
+        return fn(bot_guid, what, detail, example, out_moments_on);
+    return false;
+}
+
+void RegisterIsBotPlayerHook(IsBotPlayerFn fn)
+{
+    g_isBotPlayerHook.store(fn, std::memory_order_release);
+}
+
+bool IsBotPlayer(uint64 bot_guid)
+{
+    if (IsBotPlayerFn fn = g_isBotPlayerHook.load(std::memory_order_acquire))
+        return fn(bot_guid);
     return false;
 }
 

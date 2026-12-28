@@ -23,6 +23,7 @@
 #include "Bot/Dungeon/PrePullCc.h"      // the tank's pre-pull crowd-control request
 #include "Bot/Dungeon/LeadManaWait.h"   // the tank holds its pull for mana: no pre-pull crowd control meanwhile
 #include "Bot/PositioningGates.h"
+#include "Api/PlayerbotAnimaHooks.h"
 #include "Bot/Dungeon/Tactics/DungeonTactics.h"   // IsKnownBossUnit: the tactics table's boss flag
 #include "Bot/MarkGate.h"              // Playerbot.Behavior.MarksNeedOrder
 #include "Bot/ConjureGate.h"
@@ -23233,6 +23234,252 @@ bool LegacyVendorDispatch(BotSnapshotView const& s, BotAI& ai,
 // to an inn, otherwise do nothing. The cross-cutting layers (InGroup) and
 // the activity tier system handle most "what next" decisions.
 
+namespace {
+
+std::string IdleAnimaClassSlug(uint8 cls)
+{
+    switch (cls)
+    {
+        case CLASS_WARRIOR: return "warrior";
+        case CLASS_PALADIN: return "paladin";
+        case CLASS_HUNTER:  return "hunter";
+        case CLASS_ROGUE:   return "rogue";
+        case CLASS_PRIEST:  return "priest";
+        case CLASS_SHAMAN:  return "shaman";
+        case CLASS_MAGE:    return "mage";
+        case CLASS_WARLOCK: return "warlock";
+        case CLASS_DRUID:   return "druid";
+        default:            return "unknown";
+    }
+}
+
+std::mutex g_anima_idle_mu;
+std::unordered_map<std::string, uint32> g_anima_idle_cd;
+
+bool AnimaEdgeReady(uint64 bot_guid, char const* tag, uint64 subject, uint32 now_ms, uint32 cd_ms)
+{
+    std::string k = std::to_string(bot_guid) + ":" + tag + ":" + std::to_string(subject);
+    std::lock_guard<std::mutex> lk(g_anima_idle_mu);
+    if (g_anima_idle_cd.size() > 4096)
+        g_anima_idle_cd.clear();
+    uint32& last = g_anima_idle_cd[k];
+    if (last != 0 && now_ms - last < cd_ms)
+        return false;
+    last = now_ms ? now_ms : 1u;
+    return true;
+}
+
+void FillAnimaWorldQuery(BotSnapshotView const& s, uint32 caps, AnimaHooks::TickQuery& q)
+{
+    float bx, by, bz;
+    s.position(bx, by, bz);
+
+    if (caps & AnimaHooks::Cap_Quests)
+    {
+        for (auto const& qe : s.quests())
+        {
+            AnimaHooks::QuestSummary qs;
+            qs.quest_id = qe.quest_id;
+            qs.completed = (qe.state == 1);
+            q.quests.push_back(std::move(qs));
+            if (q.quests.size() >= 25) break;
+        }
+    }
+    if (caps & AnimaHooks::Cap_Inventory)
+    {
+        for (auto const& it : s.bag_items())
+        {
+            AnimaHooks::ItemSummary is;
+            is.entry = it.entry;
+            is.count = it.count;
+            q.inventory.push_back(std::move(is));
+            if (q.inventory.size() >= 40) break;
+        }
+    }
+    if (caps & AnimaHooks::Cap_NearbyUnits)
+    {
+        auto push_unit = [&](NearbyUnit const& u, bool hostile, bool friendly) {
+            AnimaHooks::UnitSummary us;
+            us.guid = u.guid.GetCounter();
+            us.entry = u.entry;
+            us.level = u.level;
+            us.hp_pct = u.max_hp > 0 ? int32((int64(u.hp) * 100) / u.max_hp) : 100;
+            float const dx = u.x - bx, dy = u.y - by;
+            us.distance_yd = std::sqrt(dx * dx + dy * dy);
+            us.is_player = u.is_player;
+            us.is_hostile = hostile;
+            us.is_friendly = friendly;
+            us.npc_flags = u.npc_flags;
+            q.nearby_units.push_back(std::move(us));
+        };
+        for (auto const& u : s.raw().combat.nearby_friends)
+        {
+            if (q.nearby_units.size() >= 30) break;
+            push_unit(u, false, true);
+        }
+        for (auto const& u : s.nearby_enemies())
+        {
+            if (q.nearby_units.size() >= 50) break;
+            push_unit(u, true, false);
+        }
+    }
+    if (caps & AnimaHooks::Cap_NearbyObjects)
+    {
+        for (auto const& o : s.nearby_objects())
+        {
+            AnimaHooks::ObjectSummary os;
+            os.guid = o.guid.GetCounter();
+            os.entry = o.entry;
+            float const dx = o.x - bx, dy = o.y - by;
+            os.distance_yd = std::sqrt(dx * dx + dy * dy);
+            q.nearby_objects.push_back(std::move(os));
+            if (q.nearby_objects.size() >= 25) break;
+        }
+    }
+    if (caps & AnimaHooks::Cap_Buffs)
+    {
+        for (auto const& a : s.raw().auras.own_auras)
+        {
+            AnimaHooks::BuffSummary bs;
+            bs.spell_id = a.spell_id;
+            bs.caster_guid = a.caster.GetCounter();
+            bs.is_positive = true;
+            bs.duration_ms = int32(a.remaining.count());
+            q.buffs.push_back(std::move(bs));
+            if (q.buffs.size() >= 30) break;
+        }
+    }
+}
+
+bool AnimaIdleTickAndPerception(BotAI& ai, BotSnapshotView const& s, GroupSnapshotView const& g, BotIntentEmitter& emit)
+{
+    uint64 const key = s.guid().GetCounter();
+    uint32 const now = s.published_at_ms();
+    float bx, by, bz;
+    s.position(bx, by, bz);
+
+    if (AnimaHooks::HasActiveHook("world.entity_encounter"))
+    {
+        for (auto const& f : s.raw().combat.nearby_friends)
+        {
+            if (!f.is_player || f.guid == s.guid()) continue;
+            float const dx = f.x - bx, dy = f.y - by;
+            if (dx * dx + dy * dy > 35.f * 35.f) continue;
+            if (!AnimaEdgeReady(key, "ent", f.guid.GetCounter(), now, 120000u)) continue;
+            AnimaHooks::WorldEventNotice ev;
+            ev.event_name = "world.entity_encounter";
+            ev.bot_guid = key; ev.bot_name = s.name(); ev.bot_class = IdleAnimaClassSlug(s.cls());
+            ev.level = s.level(); ev.hp_pct = s.hp_pct(); ev.mana_pct = s.power_pct(POWER_MANA);
+            ev.in_group = s.in_group() || g.exists(); ev.is_bot = true;
+            ev.data_int.emplace_back("target_guid", int64(f.guid.GetCounter()));
+            ev.data_int.emplace_back("is_player", 1);
+            ev.data_int.emplace_back("distance_yd", int64(std::sqrt(dx * dx + dy * dy)));
+            AnimaHooks::NotifyWorldEvent(ev);
+            break;
+        }
+    }
+
+    if (AnimaHooks::HasActiveHook("world.object_seen"))
+    {
+        for (auto const& o : s.nearby_objects())
+        {
+            float const dx = o.x - bx, dy = o.y - by;
+            if (dx * dx + dy * dy > 30.f * 30.f) continue;
+            if (!AnimaEdgeReady(key, "obj", o.entry, now, 120000u)) continue;
+            AnimaHooks::WorldEventNotice ev;
+            ev.event_name = "world.object_seen";
+            ev.bot_guid = key; ev.bot_name = s.name(); ev.bot_class = IdleAnimaClassSlug(s.cls());
+            ev.level = s.level(); ev.hp_pct = s.hp_pct(); ev.mana_pct = s.power_pct(POWER_MANA);
+            ev.in_group = s.in_group() || g.exists(); ev.is_bot = true;
+            ev.data_int.emplace_back("object_entry", int64(o.entry));
+            ev.data_int.emplace_back("go_type", int64(o.go_type));
+            AnimaHooks::NotifyWorldEvent(ev);
+            break;
+        }
+    }
+
+    if (AnimaHooks::HasActiveHook("buff.received"))
+    {
+        for (auto const& a : s.raw().auras.own_auras)
+        {
+            if (a.caster.IsEmpty() || a.caster == s.guid()) continue;
+            if (!AnimaEdgeReady(key, "buff", a.spell_id, now, 60000u)) continue;
+            AnimaHooks::WorldEventNotice ev;
+            ev.event_name = "buff.received";
+            ev.bot_guid = key; ev.bot_name = s.name(); ev.bot_class = IdleAnimaClassSlug(s.cls());
+            ev.level = s.level(); ev.hp_pct = s.hp_pct(); ev.mana_pct = s.power_pct(POWER_MANA);
+            ev.in_group = s.in_group() || g.exists(); ev.is_bot = true;
+            ev.data_int.emplace_back("spell_id", int64(a.spell_id));
+            ev.data_int.emplace_back("caster_guid", int64(a.caster.GetCounter()));
+            AnimaHooks::NotifyWorldEvent(ev);
+            break;
+        }
+    }
+
+    if (AnimaHooks::HasActiveHook("quest.available"))
+    {
+        for (auto const& qo : s.quest_offers())
+        {
+            if (!AnimaEdgeReady(key, "qoffer", qo.quest_id, now, 120000u)) continue;
+            AnimaHooks::WorldEventNotice ev;
+            ev.event_name = "quest.available";
+            ev.bot_guid = key; ev.bot_name = s.name(); ev.bot_class = IdleAnimaClassSlug(s.cls());
+            ev.level = s.level(); ev.hp_pct = s.hp_pct(); ev.mana_pct = s.power_pct(POWER_MANA);
+            ev.in_group = s.in_group() || g.exists(); ev.is_bot = true;
+            ev.data_int.emplace_back("quest_id", int64(qo.quest_id));
+            AnimaHooks::NotifyWorldEvent(ev);
+            break;
+        }
+    }
+
+    if (!AnimaHooks::HasActiveHook("idle.tick"))
+        return false;
+
+    uint32 const caps = AnimaHooks::RequiredCapabilities("idle.tick");
+    AnimaHooks::TickQuery q;
+    q.hook_name = "idle.tick";
+    q.bot_guid = key;
+    q.bot_name = s.name();
+    q.bot_class = IdleAnimaClassSlug(s.cls());
+    q.spec = s.spec();
+    q.level = s.level();
+    q.hp_pct = s.hp_pct();
+    q.mana_pct = s.power_pct(POWER_MANA);
+    q.in_combat = false;
+    q.is_moving = s.is_moving();
+    q.is_mounted = s.is_mounted();
+    q.in_instance = s.is_in_instance();
+    q.in_group = s.in_group() || g.exists();
+    FillAnimaWorldQuery(s, caps, q);
+
+    auto const verdict = AnimaHooks::QueryTickDecision(q);
+    for (auto const& eff : verdict.effects)
+    {
+        if (eff.kind == "queue_moment")
+        {
+            bool moments_on = false;
+            bool const queued = AnimaHooks::QueueMomentBridge(key, eff.str1, eff.str2, eff.str3, moments_on);
+            if (!queued && !moments_on && eff.flag1 && !eff.str3.empty())
+                g.exists() ? emit.say(eff.str3) : emit.say_world(eff.str3);
+        }
+        else if (eff.kind == "emote" && !eff.str1.empty())
+            emit.emote_text(eff.str1);
+        else if (eff.kind == "chat" && !eff.str2.empty())
+            (eff.str1 == "party" && g.exists()) ? emit.say(eff.str2) : emit.say_world(eff.str2);
+        else if (eff.kind == "move_to")
+            emit.move_to(eff.num1, eff.num2, eff.num3, eff.flag1);
+    }
+
+    if (verdict.kind == AnimaHooks::DecisionKind::Intent && verdict.suppress_native)
+    {
+        ai.set_last_rule_fired("idle:anima_override");
+        return true;
+    }
+    return false;
+}
+
+} // anonymous
+
 void DispatchIdle(BotAI& ai,
                   BotSnapshotView s,
                   GroupSnapshotView g,
@@ -23241,6 +23488,10 @@ void DispatchIdle(BotAI& ai,
     // Bot is dead → state machine has already transitioned (see BotAI::tick),
     // so we should not be in Idle at the same time. Defensive guard:
     if (!s.is_alive()) return;
+
+    // ADR-014A: edge-triggered world perception & generic idle.tick hook.
+    if (AnimaIdleTickAndPerception(ai, s, g, emit))
+        return;
 
     // ---- Taxi flight: stand down completely ----
     // While the core flies the bot on a taxi path (UNIT_STATE_IN_FLIGHT) the

@@ -40,6 +40,9 @@ struct RuntimeStats
     uint64 intents = 0;
     uint64 policies = 0;
     uint64 sync_timeouts = 0;
+    uint64 subscribed_hooks = 0;
+    uint64 world_events = 0;
+    uint64 effects_queued = 0;
     uint32 p50_us = 0;
     uint32 p95_us = 0;
     uint32 p99_us = 0;
@@ -62,10 +65,21 @@ bool QueryMovementJumpScale(uint64 bot_guid, std::string const& bot_name, std::s
                             float base_rate, bool in_instance, float& out_scale);
 
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+struct PendingWorldEffect
+{
+    uint64 bot_guid = 0;
+    Playerbot::AnimaHooks::ActionEffectData effect;
+};
+
 void ObserveSocial(Playerbot::AnimaHooks::SocialObserveEvent const& ev);
 Playerbot::AnimaHooks::DecisionVerdict DecideSocial(Playerbot::AnimaHooks::SocialObserveEvent const& ev);
 Playerbot::AnimaHooks::PartyRouteVerdict DecidePartyRoute(Playerbot::AnimaHooks::PartyRouteQuery const& q);
 Playerbot::AnimaHooks::DecisionVerdict DecideCombatRule(Playerbot::AnimaHooks::CombatRuleQuery const& q);
+bool HasActiveHook(char const* hook_name);
+uint32 RequiredCapabilities(char const* hook_name);
+Playerbot::AnimaHooks::TickVerdict DecideTick(Playerbot::AnimaHooks::TickQuery const& q);
+void EmitWorldEvent(Playerbot::AnimaHooks::WorldEventNotice const& ev);
+void DrainPendingEffects(std::vector<PendingWorldEffect>& out_effects);
 void OnSessionLifecycle(uint64 bot_guid, uint32 account_id, bool is_pool_account, char const* bot_name, bool opened);
 #endif
 

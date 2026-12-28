@@ -1072,6 +1072,19 @@ void Module::Init()
     wedge_watchdog_.set_noprogress_ms(Services::Config().wedge_noprogress_ms());
     wedge_watchdog_.set_noprogress_radius(Services::Config().wedge_noprogress_radius());
 
+    AnimaHooks::RegisterQueueMomentBridgeHook(
+        [](uint64 bot_guid, std::string const& what, std::string const& detail,
+           std::string const& example, bool& out_moments_on) -> bool {
+            out_moments_on = BotBridge::MomentsOn();
+            if (!out_moments_on)
+                return false;
+            return BotBridge::QueueMoment(bot_guid, what, detail, example);
+        });
+    AnimaHooks::RegisterIsBotPlayerHook(
+        [](uint64 bot_guid) -> bool {
+            return Services::Lifecycle().is_bot(bot_guid);
+        });
+
     TC_LOG_INFO("server.loading", "[PlayerbotV2] Initialization complete.");
 }
 
@@ -1239,6 +1252,8 @@ void Module::Shutdown()
         return;
 
     TC_LOG_INFO("server.loading", "[PlayerbotV2] Shutting down module.");
+    AnimaHooks::RegisterQueueMomentBridgeHook(nullptr);
+    AnimaHooks::RegisterIsBotPlayerHook(nullptr);
 
     // Disband pure-bot groups BEFORE Services::Shutdown() (which tears down the
     // bot-identity registry is_bot() relies on) so they don't persist to the

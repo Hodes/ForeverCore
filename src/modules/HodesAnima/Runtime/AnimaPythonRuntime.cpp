@@ -15,6 +15,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -129,11 +130,18 @@ struct RuntimeConfig
     bool hook_party_route = false;
     bool hook_movement_jump = false;
     bool hook_combat_apl = false;
+    bool hook_combat_tick = false;
+    bool hook_idle_tick = false;
+    bool hook_group_tick = false;
+    bool hook_world_events = false;
     uint32 max_queue = 256u;
     uint32 eval_warn_ms = 20u;
     uint32 proposal_ttl_ms = 2000u;
     uint32 policy_ttl_ms = 60000u;
     uint32 chat_sync_timeout_ms = 15u;
+    uint32 combat_tick_ttl_ms = 400u;
+    uint32 idle_tick_ttl_ms = 1500u;
+    uint32 group_tick_ttl_ms = 1000u;
 };
 
 std::mutex g_cfg_mtx;
@@ -167,7 +175,13 @@ std::atomic<uint64> g_skips{ 0 };
 std::atomic<uint64> g_intents{ 0 };
 std::atomic<uint64> g_policies{ 0 };
 std::atomic<uint64> g_sync_timeouts{ 0 };
+std::atomic<uint64> g_subscribed_hooks{ 0 };
+std::atomic<uint64> g_world_events{ 0 };
+std::atomic<uint64> g_effects_queued{ 0 };
 std::atomic<bool> g_startup_probe_ok{ false };
+
+std::shared_mutex g_subs_mtx;
+std::unordered_map<std::string, uint32> g_subscriptions;
 
 std::mutex g_err_mtx;
 std::string g_last_error;
@@ -232,6 +246,20 @@ struct ProposalEntry
 std::mutex g_proposal_mtx;
 std::unordered_map<uint64, ProposalEntry> g_proposals;
 std::unordered_set<uint64> g_proposal_inflight;
+
+struct TickProposalEntry
+{
+    Playerbot::AnimaHooks::TickVerdict verdict;
+    uint64 generation = 0;
+    SteadyClock::time_point deadline{};
+};
+
+std::mutex g_tick_mtx;
+std::unordered_map<uint64, TickProposalEntry> g_tick_proposals;
+std::unordered_set<uint64> g_tick_inflight;
+
+std::mutex g_effects_mtx;
+std::deque<PendingWorldEffect> g_pending_effects;
 #endif
 
 struct JumpPolicyEntry
@@ -260,6 +288,8 @@ enum class TaskKind : uint8
     EvalCombatProposal = 2,
     EvalGreetProposal = 3,
     EvalMovementPolicy = 4,
+    EvalTickProposal = 5,
+    DispatchWorldEvent = 6,
 };
 
 struct WorkItem
@@ -271,9 +301,12 @@ struct WorkItem
     std::string bot_class;
     float base_rate = 1.0f;
     bool in_instance = false;
+    uint32 ttl_ms = 400u;
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
     Playerbot::AnimaHooks::SocialObserveEvent social_ev;
     Playerbot::AnimaHooks::CombatRuleQuery combat_q;
+    Playerbot::AnimaHooks::TickQuery tick_q;
+    Playerbot::AnimaHooks::WorldEventNotice world_ev;
 #endif
     std::function<ControlResult(py::object&)> control_fn;
     std::promise<ControlResult>* promise = nullptr;
@@ -326,6 +359,153 @@ void StoreProposal(uint64 key, Playerbot::AnimaHooks::DecisionVerdict verdict, u
         SteadyClock::now() + std::chrono::milliseconds(ttl_ms)
     };
 }
+
+uint32 CapMaskFromNames(std::vector<std::string> const& names)
+{
+    uint32 mask = Playerbot::AnimaHooks::Cap_None;
+    for (auto const& n : names)
+    {
+        if (n == "combat_metrics")      mask |= Playerbot::AnimaHooks::Cap_CombatMetrics;
+        else if (n == "quests")         mask |= Playerbot::AnimaHooks::Cap_Quests;
+        else if (n == "inventory")      mask |= Playerbot::AnimaHooks::Cap_Inventory;
+        else if (n == "nearby_units")   mask |= Playerbot::AnimaHooks::Cap_NearbyUnits;
+        else if (n == "nearby_objects") mask |= Playerbot::AnimaHooks::Cap_NearbyObjects;
+        else if (n == "buffs")          mask |= Playerbot::AnimaHooks::Cap_Buffs;
+    }
+    return mask;
+}
+
+void SyncSubscriptionsFromHost(py::object& host)
+{
+    std::unordered_map<std::string, uint32> next;
+    try
+    {
+        py::dict subs = host.attr("subscriptions")().cast<py::dict>();
+        for (auto item : subs)
+        {
+            std::string hook = py::cast<std::string>(item.first);
+            std::vector<std::string> caps = py::cast<std::vector<std::string>>(item.second);
+            next.emplace(std::move(hook), CapMaskFromNames(caps));
+        }
+    }
+    catch (std::exception const& e)
+    {
+        TC_LOG_WARN("server.loading", "[HodesAnima][Python] Failed to sync subscriptions: {}", e.what());
+        return;
+    }
+    uint64 const count = uint64(next.size());
+    {
+        std::unique_lock<std::shared_mutex> lk(g_subs_mtx);
+        g_subscriptions = std::move(next);
+    }
+    g_subscribed_hooks.store(count, std::memory_order_release);
+}
+
+Playerbot::AnimaHooks::ActionEffectData DictToEffect(py::dict const& d)
+{
+    Playerbot::AnimaHooks::ActionEffectData eff;
+    if (d.contains("kind"))
+        eff.kind = d["kind"].cast<std::string>();
+    if (!d.contains("params") || !py::isinstance<py::dict>(d["params"]))
+        return eff;
+
+    py::dict p = d["params"].cast<py::dict>();
+    if (eff.kind == "queue_moment")
+    {
+        if (p.contains("what")) eff.str1 = p["what"].cast<std::string>();
+        if (p.contains("detail")) eff.str2 = p["detail"].cast<std::string>();
+        if (p.contains("example")) eff.str3 = p["example"].cast<std::string>();
+        if (p.contains("fallback_without_llm")) eff.flag1 = p["fallback_without_llm"].cast<bool>();
+        if (p.contains("cooldown_ms")) eff.uint2 = p["cooldown_ms"].cast<uint32>();
+    }
+    else if (eff.kind == "chat")
+    {
+        if (p.contains("channel")) eff.str1 = p["channel"].cast<std::string>();
+        if (p.contains("text")) eff.str2 = p["text"].cast<std::string>();
+        if (p.contains("target")) eff.str3 = p["target"].cast<std::string>();
+    }
+    else if (eff.kind == "emote")
+    {
+        if (p.contains("name")) eff.str1 = p["name"].cast<std::string>();
+    }
+    else if (eff.kind == "cast_spell")
+    {
+        if (p.contains("role")) eff.str1 = p["role"].cast<std::string>();
+        if (p.contains("target")) eff.str2 = p["target"].cast<std::string>();
+        if (p.contains("spell_id")) eff.uint2 = p["spell_id"].cast<uint32>();
+        if (p.contains("target_guid")) eff.uint1 = p["target_guid"].cast<uint64>();
+    }
+    else if (eff.kind == "move_to")
+    {
+        if (p.contains("x")) eff.num1 = p["x"].cast<float>();
+        if (p.contains("y")) eff.num2 = p["y"].cast<float>();
+        if (p.contains("z")) eff.num3 = p["z"].cast<float>();
+        if (p.contains("run")) eff.flag1 = p["run"].cast<bool>();
+    }
+    else if (eff.kind == "hold_position")
+    {
+        if (p.contains("duration_ms")) eff.uint2 = p["duration_ms"].cast<uint32>();
+    }
+    return eff;
+}
+
+std::vector<Playerbot::AnimaHooks::ActionEffectData> ParseEffectsList(py::dict const& res)
+{
+    std::vector<Playerbot::AnimaHooks::ActionEffectData> out;
+    if (!res.contains("effects") || !py::isinstance<py::list>(res["effects"]))
+        return out;
+    for (auto item : res["effects"].cast<py::list>())
+    {
+        if (py::isinstance<py::dict>(item))
+            out.push_back(DictToEffect(item.cast<py::dict>()));
+    }
+    return out;
+}
+
+Playerbot::AnimaHooks::TickVerdict DictToTickVerdict(py::dict const& res)
+{
+    Playerbot::AnimaHooks::TickVerdict v;
+    v.kind = ParseKind(res["kind"].cast<std::string>());
+    v.reason = res["reason"].cast<std::string>();
+    if (res.contains("payload") && py::isinstance<py::dict>(res["payload"]))
+    {
+        py::dict pl = res["payload"].cast<py::dict>();
+        if (pl.contains("intent"))           v.directive = pl["intent"].cast<std::string>();
+        if (pl.contains("suppress_native"))  v.suppress_native = pl["suppress_native"].cast<bool>();
+        if (pl.contains("distance_yd"))      v.distance_yd = pl["distance_yd"].cast<float>();
+        if (pl.contains("min_mob_clearance_yd")) v.min_clearance_yd = pl["min_mob_clearance_yd"].cast<float>();
+        if (pl.contains("prefer_hub"))       v.prefer_hub = pl["prefer_hub"].cast<bool>();
+        if (pl.contains("use_escape_tools")) v.use_escape_tools = pl["use_escape_tools"].cast<bool>();
+        if (pl.contains("commit_ms"))        v.commit_ms = pl["commit_ms"].cast<uint32>();
+        if (pl.contains("cooldown_ms"))      v.cooldown_ms = pl["cooldown_ms"].cast<uint32>();
+    }
+    v.effects = ParseEffectsList(res);
+    return v;
+}
+
+void StoreTickProposal(uint64 key, Playerbot::AnimaHooks::TickVerdict verdict, uint64 gen, uint32 ttl_ms)
+{
+    std::lock_guard<std::mutex> lk(g_tick_mtx);
+    g_tick_inflight.erase(key);
+    if (g_tick_proposals.size() > 2048)
+        g_tick_proposals.clear();
+    g_tick_proposals[key] = TickProposalEntry{
+        std::move(verdict),
+        gen,
+        SteadyClock::now() + std::chrono::milliseconds(ttl_ms)
+    };
+}
+
+void QueuePendingEffect(uint64 bot_guid, Playerbot::AnimaHooks::ActionEffectData eff)
+{
+    if (eff.kind.empty())
+        return;
+    std::lock_guard<std::mutex> lk(g_effects_mtx);
+    if (g_pending_effects.size() >= 512)
+        g_pending_effects.pop_front();
+    g_pending_effects.push_back(PendingWorldEffect{ bot_guid, std::move(eff) });
+    g_effects_queued.fetch_add(1, std::memory_order_relaxed);
+}
 #endif
 
 void InvalidateAllCaches()
@@ -335,6 +515,11 @@ void InvalidateAllCaches()
         std::lock_guard<std::mutex> lk(g_proposal_mtx);
         g_proposals.clear();
         g_proposal_inflight.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_tick_mtx);
+        g_tick_proposals.clear();
+        g_tick_inflight.clear();
     }
 #endif
     {
@@ -408,6 +593,9 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
             py::object host = host_cls(scripts_dir);
 
             SyncStatsFromHost(host);
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+            SyncSubscriptionsFromHost(host);
+#endif
 
             try
             {
@@ -415,6 +603,9 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                 bool const probe_ok = probe["ok"].cast<bool>();
                 g_startup_probe_ok.store(probe_ok, std::memory_order_release);
                 SyncStatsFromHost(host);
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+            SyncSubscriptionsFromHost(host);
+#endif
                 TC_LOG_INFO("server.loading",
                     "[HodesAnima][Python] Embedded CPython 3.12 runtime started (mode={}, generation={}, scripts={}, handlers={}, probe={})",
                     mode,
@@ -458,6 +649,9 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                     {
                         item.control_fn(host);
                         SyncStatsFromHost(host);
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+            SyncSubscriptionsFromHost(host);
+#endif
                     }
                     catch (std::exception const& e)
                     {
@@ -489,6 +683,9 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                             SteadyClock::now() - t0).count());
                         RecordLatencyUs(dt_us);
                         SyncStatsFromHost(host);
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+            SyncSubscriptionsFromHost(host);
+#endif
 
                         std::string const kind = res["kind"].cast<std::string>();
                         if (kind == "policy" && res.contains("payload") && py::isinstance<py::dict>(res["payload"]))
@@ -522,6 +719,190 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                 }
 
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+                if (item.kind == TaskKind::EvalTickProposal)
+                {
+                    try
+                    {
+                        auto const& q = item.tick_q;
+                        py::dict bot;
+                        bot["guid"] = q.bot_guid;
+                        bot["name"] = q.bot_name;
+                        bot["bot_class"] = q.bot_class;
+                        bot["spec"] = q.spec;
+                        bot["level"] = q.level;
+                        bot["zone"] = q.zone;
+                        bot["area"] = q.area;
+                        bot["hp_pct"] = q.hp_pct;
+                        bot["mana_pct"] = q.mana_pct;
+                        bot["in_combat"] = q.in_combat;
+                        bot["is_moving"] = q.is_moving;
+                        bot["is_mounted"] = q.is_mounted;
+                        bot["in_instance"] = q.in_instance;
+                        bot["in_group"] = q.in_group;
+                        bot["party_mode"] = q.party_mode;
+                        bot["attackers_count"] = q.attackers_count;
+
+                        py::dict metrics;
+                        metrics["melee_attackers"] = q.metrics.melee_attackers;
+                        metrics["nearby_hostiles_count"] = q.metrics.nearby_hostiles_count;
+                        metrics["damage_immune_attackers"] = q.metrics.damage_immune_attackers;
+                        metrics["max_victim_hp_pct"] = q.metrics.max_victim_hp_pct;
+                        metrics["hp_loss_pct_per_sec"] = q.metrics.hp_loss_pct_per_sec;
+                        metrics["time_to_die_s"] = q.metrics.time_to_die_s;
+                        metrics["active_directive"] = q.metrics.active_directive;
+                        metrics["directive_elapsed_ms"] = q.metrics.directive_elapsed_ms;
+                        metrics["survival_item_used"] = q.metrics.survival_item_used;
+
+                        py::dict world;
+                        if (!q.quests.empty())
+                        {
+                            py::list ql;
+                            for (auto const& qs : q.quests)
+                            {
+                                py::dict d;
+                                d["quest_id"] = qs.quest_id;
+                                d["title"] = qs.title;
+                                d["completed"] = qs.completed;
+                                d["progress"] = qs.progress;
+                                ql.append(std::move(d));
+                            }
+                            world["quests"] = std::move(ql);
+                        }
+                        if (!q.inventory.empty())
+                        {
+                            py::list il;
+                            for (auto const& it : q.inventory)
+                            {
+                                py::dict d;
+                                d["entry"] = it.entry;
+                                d["name"] = it.name;
+                                d["count"] = it.count;
+                                d["item_class"] = it.item_class;
+                                il.append(std::move(d));
+                            }
+                            world["inventory"] = std::move(il);
+                        }
+                        if (!q.nearby_units.empty())
+                        {
+                            py::list ul;
+                            for (auto const& u : q.nearby_units)
+                            {
+                                py::dict d;
+                                d["guid"] = u.guid;
+                                d["name"] = u.name;
+                                d["entry"] = u.entry;
+                                d["level"] = u.level;
+                                d["hp_pct"] = u.hp_pct;
+                                d["distance_yd"] = u.distance_yd;
+                                d["is_player"] = u.is_player;
+                                d["is_hostile"] = u.is_hostile;
+                                d["is_friendly"] = u.is_friendly;
+                                d["npc_flags"] = u.npc_flags;
+                                ul.append(std::move(d));
+                            }
+                            world["nearby_units"] = std::move(ul);
+                        }
+                        if (!q.nearby_objects.empty())
+                        {
+                            py::list ol;
+                            for (auto const& o : q.nearby_objects)
+                            {
+                                py::dict d;
+                                d["guid"] = o.guid;
+                                d["name"] = o.name;
+                                d["entry"] = o.entry;
+                                d["distance_yd"] = o.distance_yd;
+                                ol.append(std::move(d));
+                            }
+                            world["nearby_objects"] = std::move(ol);
+                        }
+                        if (!q.buffs.empty())
+                        {
+                            py::list bl;
+                            for (auto const& b : q.buffs)
+                            {
+                                py::dict d;
+                                d["spell_id"] = b.spell_id;
+                                d["caster_guid"] = b.caster_guid;
+                                d["is_positive"] = b.is_positive;
+                                d["duration_ms"] = b.duration_ms;
+                                bl.append(std::move(d));
+                            }
+                            world["buffs"] = std::move(bl);
+                        }
+
+                        py::dict payload;
+                        payload["bot"] = std::move(bot);
+                        payload["soul"] = BuildSoulDict(q.bot_guid);
+                        payload["metrics"] = std::move(metrics);
+                        payload["world"] = std::move(world);
+                        payload["in_pvp"] = q.in_pvp;
+
+                        py::dict res = host.attr("evaluate_tick")(q.hook_name, std::move(payload)).cast<py::dict>();
+                        auto const dt_us = uint32(std::chrono::duration_cast<std::chrono::microseconds>(
+                            SteadyClock::now() - t0).count());
+                        RecordLatencyUs(dt_us);
+                        SyncStatsFromHost(host);
+
+                        StoreTickProposal(item.cache_key, DictToTickVerdict(res),
+                                          g_generation.load(std::memory_order_relaxed), item.ttl_ms);
+                    }
+                    catch (std::exception const& e)
+                    {
+                        std::lock_guard<std::mutex> lk(g_tick_mtx);
+                        g_tick_inflight.erase(item.cache_key);
+                        g_errors.fetch_add(1, std::memory_order_relaxed);
+                        SetLastError(e.what());
+                    }
+                    continue;
+                }
+
+                if (item.kind == TaskKind::DispatchWorldEvent)
+                {
+                    try
+                    {
+                        auto const& ev = item.world_ev;
+                        py::dict bot;
+                        bot["guid"] = ev.bot_guid;
+                        bot["name"] = ev.bot_name;
+                        bot["bot_class"] = ev.bot_class;
+                        bot["level"] = ev.level;
+                        bot["zone"] = ev.zone;
+                        bot["area"] = ev.area;
+                        bot["hp_pct"] = ev.hp_pct;
+                        bot["mana_pct"] = ev.mana_pct;
+                        bot["in_combat"] = ev.in_combat;
+                        bot["in_group"] = ev.in_group;
+                        bot["in_instance"] = ev.in_instance;
+
+                        py::dict data;
+                        for (auto const& [k, val] : ev.data_str)
+                            data[py::str(k)] = val;
+                        for (auto const& [k, val] : ev.data_int)
+                            data[py::str(k)] = val;
+
+                        py::dict payload;
+                        payload["bot"] = std::move(bot);
+                        payload["soul"] = BuildSoulDict(ev.bot_guid);
+                        payload["data"] = std::move(data);
+
+                        py::dict res = host.attr("dispatch_event")(ev.event_name, std::move(payload)).cast<py::dict>();
+                        auto const dt_us = uint32(std::chrono::duration_cast<std::chrono::microseconds>(
+                            SteadyClock::now() - t0).count());
+                        RecordLatencyUs(dt_us);
+                        SyncStatsFromHost(host);
+
+                        for (auto& eff : ParseEffectsList(res))
+                            QueuePendingEffect(ev.bot_guid, std::move(eff));
+                    }
+                    catch (std::exception const& e)
+                    {
+                        g_errors.fetch_add(1, std::memory_order_relaxed);
+                        SetLastError(e.what());
+                    }
+                    continue;
+                }
+
                 if (item.kind == TaskKind::EvalCombatProposal)
                 {
                     try
@@ -553,6 +934,9 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                             SteadyClock::now() - t0).count());
                         RecordLatencyUs(dt_us);
                         SyncStatsFromHost(host);
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+            SyncSubscriptionsFromHost(host);
+#endif
 
                         auto verdict = DictToVerdict(res);
                         StoreProposal(item.cache_key, std::move(verdict),
@@ -600,6 +984,9 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                         SteadyClock::now() - t0).count());
                     RecordLatencyUs(dt_us);
                     SyncStatsFromHost(host);
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+            SyncSubscriptionsFromHost(host);
+#endif
 
                     if (item.kind == TaskKind::EvalGreetProposal)
                     {
@@ -676,11 +1063,18 @@ void ReloadConfig()
     next.hook_party_route = sConfigMgr->GetBoolDefault("Playerbot.HodesAnima.Python.Hook.PartyRoute", false);
     next.hook_movement_jump = sConfigMgr->GetBoolDefault("Playerbot.HodesAnima.Python.Hook.MovementJump", false);
     next.hook_combat_apl = sConfigMgr->GetBoolDefault("Playerbot.HodesAnima.Python.Hook.CombatApl", false);
+    next.hook_combat_tick = sConfigMgr->GetBoolDefault("Playerbot.HodesAnima.Python.Hook.CombatTick", false);
+    next.hook_idle_tick = sConfigMgr->GetBoolDefault("Playerbot.HodesAnima.Python.Hook.IdleTick", false);
+    next.hook_group_tick = sConfigMgr->GetBoolDefault("Playerbot.HodesAnima.Python.Hook.GroupTick", false);
+    next.hook_world_events = sConfigMgr->GetBoolDefault("Playerbot.HodesAnima.Python.Hook.WorldEvents", false);
     next.max_queue = uint32(std::clamp(sConfigMgr->GetIntDefault("Playerbot.HodesAnima.Python.MaxQueue", 256), 16, 4096));
     next.eval_warn_ms = uint32(std::clamp(sConfigMgr->GetIntDefault("Playerbot.HodesAnima.Python.EvalTimeoutWarnMs", 20), 1, 5000));
     next.proposal_ttl_ms = uint32(std::clamp(sConfigMgr->GetIntDefault("Playerbot.HodesAnima.Python.ProposalTtlMs", 2000), 250, 10000));
     next.policy_ttl_ms = uint32(std::clamp(sConfigMgr->GetIntDefault("Playerbot.HodesAnima.Python.PolicyTtlMs", 60000), 5000, 300000));
     next.chat_sync_timeout_ms = uint32(std::clamp(sConfigMgr->GetIntDefault("Playerbot.HodesAnima.Python.ChatSyncTimeoutMs", 15), 5, 100));
+    next.combat_tick_ttl_ms = uint32(std::clamp(sConfigMgr->GetIntDefault("Playerbot.HodesAnima.Python.CombatTickTtlMs", 400), 150, 3000));
+    next.idle_tick_ttl_ms = uint32(std::clamp(sConfigMgr->GetIntDefault("Playerbot.HodesAnima.Python.IdleTickTtlMs", 1500), 500, 10000));
+    next.group_tick_ttl_ms = uint32(std::clamp(sConfigMgr->GetIntDefault("Playerbot.HodesAnima.Python.GroupTickTtlMs", 1000), 300, 10000));
 
     std::lock_guard<std::mutex> lk(g_cfg_mtx);
     g_cfg = std::move(next);
@@ -768,6 +1162,9 @@ RuntimeStats GetStats()
     st.intents = g_intents.load(std::memory_order_relaxed);
     st.policies = g_policies.load(std::memory_order_relaxed);
     st.sync_timeouts = g_sync_timeouts.load(std::memory_order_relaxed);
+    st.subscribed_hooks = g_subscribed_hooks.load(std::memory_order_relaxed);
+    st.world_events = g_world_events.load(std::memory_order_relaxed);
+    st.effects_queued = g_effects_queued.load(std::memory_order_relaxed);
     ComputePercentiles(st.p50_us, st.p95_us, st.p99_us);
     st.startup_probe_ok = g_startup_probe_ok.load(std::memory_order_relaxed);
     st.last_error = GetLastError();
@@ -792,6 +1189,9 @@ bool RequestReload(std::string& out_summary)
         if (ok)
         {
             InvalidateAllCaches();
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+            SyncSubscriptionsFromHost(host);
+#endif
             return { true, "Reload OK: generation=" + std::to_string(gen) + " scripts=" + std::to_string(scripts) + " handlers=" + std::to_string(handlers) };
         }
         return { false, "Reload FAILED (kept generation=" + std::to_string(gen) + "): " + err };
@@ -1176,6 +1576,164 @@ Playerbot::AnimaHooks::DecisionVerdict DecideCombatRule(Playerbot::AnimaHooks::C
     (void)q;
     return def;
 #endif
+}
+
+bool HasActiveHook(char const* hook_name)
+{
+#ifdef HODES_ANIMA_WITH_PYTHON
+    if (!hook_name || !*hook_name)
+        return false;
+    if (!g_running.load(std::memory_order_acquire) || g_subscribed_hooks.load(std::memory_order_acquire) == 0)
+        return false;
+    std::shared_lock<std::shared_mutex> lk(g_subs_mtx);
+    return g_subscriptions.find(hook_name) != g_subscriptions.end();
+#else
+    (void)hook_name;
+    return false;
+#endif
+}
+
+uint32 RequiredCapabilities(char const* hook_name)
+{
+#ifdef HODES_ANIMA_WITH_PYTHON
+    if (!hook_name || !*hook_name)
+        return Playerbot::AnimaHooks::Cap_None;
+    if (!g_running.load(std::memory_order_acquire) || g_subscribed_hooks.load(std::memory_order_acquire) == 0)
+        return Playerbot::AnimaHooks::Cap_None;
+    std::shared_lock<std::shared_mutex> lk(g_subs_mtx);
+    if (auto it = g_subscriptions.find(hook_name); it != g_subscriptions.end())
+        return it->second;
+    return Playerbot::AnimaHooks::Cap_None;
+#else
+    (void)hook_name;
+    return Playerbot::AnimaHooks::Cap_None;
+#endif
+}
+
+Playerbot::AnimaHooks::TickVerdict DecideTick(Playerbot::AnimaHooks::TickQuery const& q)
+{
+    Playerbot::AnimaHooks::TickVerdict def;
+#ifdef HODES_ANIMA_WITH_PYTHON
+    if (!HasActiveHook(q.hook_name.c_str()))
+        return def;
+
+    RuntimeConfig cfg;
+    uint32 ttl_ms = 400u;
+    {
+        std::lock_guard<std::mutex> lk(g_cfg_mtx);
+        if (g_cfg.mode != "active" || !IsBotAllowed(g_cfg, q.bot_name))
+            return def;
+        if (q.hook_name == "combat.tick")
+        {
+            if (!g_cfg.hook_combat_tick) return def;
+            ttl_ms = g_cfg.combat_tick_ttl_ms;
+        }
+        else if (q.hook_name == "idle.tick")
+        {
+            if (!g_cfg.hook_idle_tick) return def;
+            ttl_ms = g_cfg.idle_tick_ttl_ms;
+        }
+        else if (q.hook_name == "group.tick")
+        {
+            if (!g_cfg.hook_group_tick) return def;
+            ttl_ms = g_cfg.group_tick_ttl_ms;
+        }
+        cfg = g_cfg;
+    }
+
+    uint64 const key = HashCombine(q.bot_guid, HashString(q.hook_name));
+    uint64 const cur_gen = g_generation.load(std::memory_order_relaxed);
+    auto const now = SteadyClock::now();
+    {
+        std::lock_guard<std::mutex> lk(g_tick_mtx);
+        if (auto it = g_tick_proposals.find(key); it != g_tick_proposals.end())
+        {
+            auto entry = std::move(it->second);
+            g_tick_proposals.erase(it);
+            if (entry.generation == cur_gen && now <= entry.deadline)
+            {
+                g_hits.fetch_add(1, std::memory_order_relaxed);
+                if (entry.verdict.kind == Playerbot::AnimaHooks::DecisionKind::Intent)
+                    g_intents.fetch_add(1, std::memory_order_relaxed);
+                return entry.verdict;
+            }
+            g_expired.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_misses.fetch_add(1, std::memory_order_relaxed);
+        if (!g_tick_inflight.insert(key).second)
+            return def;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_queue_mtx);
+        if (g_stopping || g_queue.size() >= cfg.max_queue)
+        {
+            if (g_queue.size() >= cfg.max_queue)
+                g_dropped_overflow.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> tlk(g_tick_mtx);
+            g_tick_inflight.erase(key);
+            return def;
+        }
+        WorkItem item;
+        item.kind = TaskKind::EvalTickProposal;
+        item.cache_key = key;
+        item.ttl_ms = ttl_ms;
+        item.tick_q = q;
+        g_queue.push_back(std::move(item));
+    }
+    g_queue_cv.notify_one();
+    return def;
+#else
+    (void)q;
+    return def;
+#endif
+}
+
+void EmitWorldEvent(Playerbot::AnimaHooks::WorldEventNotice const& ev)
+{
+#ifdef HODES_ANIMA_WITH_PYTHON
+    if (!HasActiveHook(ev.event_name.c_str()))
+        return;
+
+    RuntimeConfig cfg;
+    {
+        std::lock_guard<std::mutex> lk(g_cfg_mtx);
+        if (!g_cfg.enabled || g_cfg.mode != "active" || !g_cfg.hook_world_events)
+            return;
+        if (!IsBotAllowed(g_cfg, ev.bot_name))
+            return;
+        cfg = g_cfg;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_queue_mtx);
+        if (g_stopping || g_queue.size() >= cfg.max_queue)
+        {
+            if (g_queue.size() >= cfg.max_queue)
+                g_dropped_overflow.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        WorkItem item;
+        item.kind = TaskKind::DispatchWorldEvent;
+        item.world_ev = ev;
+        g_queue.push_back(std::move(item));
+    }
+    g_world_events.fetch_add(1, std::memory_order_relaxed);
+    g_queue_cv.notify_one();
+#else
+    (void)ev;
+#endif
+}
+
+void DrainPendingEffects(std::vector<PendingWorldEffect>& out_effects)
+{
+    out_effects.clear();
+    std::lock_guard<std::mutex> lk(g_effects_mtx);
+    while (!g_pending_effects.empty())
+    {
+        out_effects.push_back(std::move(g_pending_effects.front()));
+        g_pending_effects.pop_front();
+    }
 }
 
 void OnSessionLifecycle(uint64 bot_guid, uint32 account_id, bool is_pool_account, char const* bot_name, bool opened)
