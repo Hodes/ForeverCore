@@ -571,7 +571,11 @@ void DispatchInGroup(BotAI& ai,
     // and has drifted beyond the leash from the leader drops it and goes back to follow, so no bot runs off after a mob the group never
     // pulled (a kited or fleeing mob, a pack past the aggressive radius). A mob on the bot or on a member is never dropped.
     // Not while the leader has just ordered it (attack / pull window, an engage order, pull back, fallback): his call has no leash.
-    if (snapshot.is_led_by_player() && !snapshot.in_battleground() && !snapshot.victim().IsEmpty() &&
+    BotAI::PartyMode const leash_pm = ai.effective_party_mode(snapshot);
+    bool const open_world_free_leash = (leash_pm == BotAI::PartyMode::FreeOpenWorld) ||
+        (leash_pm == BotAI::PartyMode::Orbit && !ai.orbit_returning());
+    if (!open_world_free_leash &&
+        snapshot.is_led_by_player() && !snapshot.in_battleground() && !snapshot.victim().IsEmpty() &&
         (!snapshot.is_in_instance() || (!ai.dungeon_active() && snapshot.victim_info() && !Classic::IsBossUnit(*snapshot.victim_info()))) &&
         !ai.owner_order_window_open() && !ai.pull_back_active() && !ai.fallback_active() &&
         !(ai.is_manual_mode(snapshot.published_at_ms()) && ai.owner_command() == BotAI::OwnerCommand::Engage))
