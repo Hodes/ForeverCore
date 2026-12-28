@@ -1043,7 +1043,7 @@ char const* CheckActionContext(Act a, ActionContext const& ctx)
                              a == Act::Step))
         return "not in a dungeon, raid or battleground (the bots' own logic leads there)";
     if (ctx.in_combat && !(a == Act::Attack || a == Act::StopAttack || a == Act::Flee || a == Act::Follow || a == Act::Stay ||
-                           a == Act::Cast || a == Act::Order || a == Act::Step))
+                           a == Act::Cast || a == Act::Order || a == Act::Step || a == Act::PartyOrbit || a == Act::PartyFree))
         return "not while fighting";
     return nullptr;
 }
