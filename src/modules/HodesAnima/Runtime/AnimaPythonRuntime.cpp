@@ -731,6 +731,24 @@ Playerbot::AnimaHooks::ActionEffectData DictToEffect(py::dict const& d)
             if (eid > 0 || eff.int1 == 0)
                 eff.int1 = eid;
         }
+        if (p.contains("target_level")) eff.int1 = p["target_level"].cast<int32>();
+        if (p.contains("target_zone"))  eff.str4 = p["target_zone"].cast<std::string>();
+        if (p.contains("relocate"))     eff.flag1 = p["relocate"].cast<bool>();
+        if (p.contains("operation_id") && eff.str3.empty()) eff.str3 = p["operation_id"].cast<std::string>();
+        for (char const* list_key : { "prereq_ids", "completed_quest_ids" })
+        {
+            if (p.contains(list_key) && py::isinstance<py::list>(p[list_key]))
+            {
+                std::string csv;
+                for (auto item : p[list_key].cast<py::list>())
+                {
+                    if (!csv.empty()) csv += ",";
+                    csv += std::to_string(item.cast<uint32>());
+                }
+                eff.json_payload = csv;
+                break;
+            }
+        }
     }
     return eff;
 }

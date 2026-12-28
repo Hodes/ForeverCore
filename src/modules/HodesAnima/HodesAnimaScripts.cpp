@@ -623,6 +623,50 @@ void ExecutePendingEffect(HodesAnima::Runtime::PendingWorldEffect const& item)
             }
             return;
         }
+        if (op == "sync_quest_chain" && eff.uint2 > 0 && p->IsAlive())
+        {
+            if (!eff.json_payload.empty())
+            {
+                std::stringstream ss(eff.json_payload);
+                std::string tok;
+                while (std::getline(ss, tok, ','))
+                {
+                    if (tok.empty()) continue;
+                    uint32 const pid = uint32(std::strtoul(tok.c_str(), nullptr, 10));
+                    if (pid > 0 && p->GetQuestStatus(pid) != QUEST_STATUS_REWARDED)
+                        p->SetQuestStatus(pid, QUEST_STATUS_REWARDED);
+                }
+            }
+            if (Quest const* q = sObjectMgr->GetQuestTemplate(eff.uint2))
+            {
+                if (p->GetQuestStatus(eff.uint2) == QUEST_STATUS_NONE && p->CanAddQuest(q, false))
+                    p->AddQuestAndCheckCompletion(q, p);
+            }
+            return;
+        }
+        if (op == "apply_progression" && eff.int1 > 0 && p->IsAlive())
+        {
+            uint8 const target_lvl = uint8(std::clamp(eff.int1, 1, 60));
+            if (target_lvl > p->GetLevel())
+            {
+                p->GiveLevel(target_lvl);
+                p->InitTalentForLevel();
+                p->LearnDefaultSkills();
+            }
+            if (!eff.json_payload.empty())
+            {
+                std::stringstream ss(eff.json_payload);
+                std::string tok;
+                while (std::getline(ss, tok, ','))
+                {
+                    if (tok.empty()) continue;
+                    uint32 const qid = uint32(std::strtoul(tok.c_str(), nullptr, 10));
+                    if (qid > 0 && p->GetQuestStatus(qid) != QUEST_STATUS_REWARDED)
+                        p->SetQuestStatus(qid, QUEST_STATUS_REWARDED);
+                }
+            }
+            return;
+        }
         if (op == "use_item" && p->IsAlive())
         {
             Item* it = FindBagItem(p, uint32(eff.int1 > 0 ? eff.int1 : 0), eff.str3, /*allow_quest=*/true, /*allow_hearthstone=*/true);
@@ -1282,6 +1326,25 @@ public:
         ev.data_int.emplace_back("shareable", (st == QUEST_STATUS_INCOMPLETE && player->CanShareQuest(questId)) ? 1 : 0);
         EnrichPartyMeta(ev, player);
         HodesAnima::Runtime::EmitWorldEvent(ev);
+        if (st == QUEST_STATUS_INCOMPLETE && HodesAnima::Runtime::HasActiveHook("quest.party_accepted"))
+        {
+            if (Group* grp = player->GetGroup())
+            {
+                for (GroupReference const& itr : grp->GetMembers())
+                {
+                    Player* member = itr.GetSource();
+                    if (!member || member == player || !member->IsInWorld() || !member->IsAlive())
+                        continue;
+                    if (member->GetZoneId() != player->GetZoneId())
+                        continue;
+                    auto pev = MakePlayerNotice("quest.party_accepted", member);
+                    pev.data_int.emplace_back("quest_id", int64(questId));
+                    pev.data_int.emplace_back("human_level", int64(player->GetLevel()));
+                    pev.data_str.emplace_back("human_name", player->GetName());
+                    HodesAnima::Runtime::EmitWorldEvent(pev);
+                }
+            }
+        }
 #else
         (void)player; (void)questId;
 #endif
