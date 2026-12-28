@@ -7,8 +7,10 @@
 #include "Chat.h"
 #include "ChatCommand.h"
 #include "Creature.h"
+#include "DB2Stores.h"
 #include "DB2Structure.h"
 #include "GameObject.h"
+#include "GameTime.h"
 #include "Group.h"
 #include "Item.h"
 #include "ItemTemplate.h"
@@ -19,6 +21,7 @@
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "QuestDef.h"
 #include "QuestPackets.h"
 #include "RBAC.h"
 #include "ScriptMgr.h"
@@ -29,9 +32,12 @@
 #include "SpellMgr.h"
 #include "StringFormat.h"
 #include "TradeData.h"
+#include "World.h"
 #include "WorldSession.h"
 
+#include <algorithm>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -53,8 +59,123 @@ std::unordered_map<std::string, std::chrono::steady_clock::time_point> g_moment_
 void OnSessionLifecycleDispatch(uint64 bot_guid, uint32 account_id, bool is_pool_account,
                                 char const* bot_name, bool opened)
 {
+    if (opened && bot_name && bot_name[0] != '\0')
+        HodesAnima::Runtime::UpdatePlayerMeta(bot_guid, bot_name, true);
+    else if (!opened)
+        HodesAnima::Runtime::RemovePlayerMeta(bot_guid);
     HodesAnima::Runtime::OnSessionLifecycle(bot_guid, account_id, is_pool_account, bot_name, opened);
     HodesAnima::Transport::NotifySessionLifecycle(bot_guid, account_id, is_pool_account, bot_name, opened);
+}
+
+std::string LocalizedZoneName(uint32 zone_id)
+{
+    if (AreaTableEntry const* ae = sAreaTableStore.LookupEntry(zone_id))
+    {
+        char const* loc = ae->AreaName[sWorld->GetDefaultDbcLocale()];
+        if (loc && loc[0] != '\0')
+            return loc;
+        char const* en = ae->AreaName[LOCALE_enUS];
+        if (en && en[0] != '\0')
+            return en;
+    }
+    return {};
+}
+
+std::string LocalizedQuestTitleHodes(uint32 quest_id)
+{
+    Quest const* qt = sObjectMgr->GetQuestTemplate(quest_id);
+    if (!qt)
+        return {};
+    std::string title = qt->GetLogTitle();
+    if (QuestTemplateLocale const* ql = sObjectMgr->GetQuestLocale(quest_id))
+        ObjectMgr::GetLocaleString(ql->LogTitle, sWorld->GetDefaultDbcLocale(), title);
+    return title;
+}
+
+std::string LocalizedSpellNameHodes(SpellInfo const* si)
+{
+    if (!si || !si->SpellName)
+        return {};
+    char const* loc = (*si->SpellName)[sWorld->GetDefaultDbcLocale()];
+    if (loc && loc[0] != '\0')
+        return loc;
+    char const* en = (*si->SpellName)[LOCALE_enUS];
+    return en ? std::string(en) : std::string{};
+}
+
+std::string LocalizedSkillNameHodes(uint32 skill_id)
+{
+    if (SkillLineEntry const* sle = sSkillLineStore.LookupEntry(skill_id))
+    {
+        char const* loc = sle->DisplayName[sWorld->GetDefaultDbcLocale()];
+        if (loc && loc[0] != '\0')
+            return loc;
+        char const* en = sle->DisplayName[LOCALE_enUS];
+        if (en && en[0] != '\0')
+            return en;
+    }
+    return {};
+}
+
+void RefreshGroupHumanFlag(Group* grp)
+{
+    if (!grp)
+        return;
+    bool has_human = false;
+    for (GroupReference const& ref : grp->GetMembers())
+    {
+        Player const* m = ref.GetSource();
+        if (m && m->IsInWorld() && !Playerbot::AnimaHooks::IsBotPlayer(m->GetGUID().GetCounter()))
+        {
+            has_human = true;
+            break;
+        }
+    }
+    HodesAnima::Runtime::UpdateGroupHumanFlag(grp->GetGUID().GetCounter(), has_human);
+}
+
+struct BotCombatStats
+{
+    uint32 started_ms = 0;
+    uint32 max_hp = 1;
+    int32 min_hp_pct = 100;
+    uint64 total_damage_taken = 0;
+    std::vector<uint64> attacker_guids;
+    uint32 kills_in_combat = 0;
+    bool was_in_danger = false;
+    std::unordered_map<uint64, uint64> human_assist_dmg;
+    uint64 saved_by_guid = 0;
+    std::string saved_by_name;
+    bool saved_by_is_bot = true;
+    std::string saved_reason;
+};
+
+std::mutex g_combat_stats_mtx;
+std::unordered_map<uint64, BotCombatStats> g_combat_stats;
+
+std::mutex g_trade_snap_mtx;
+std::unordered_map<uint64, Playerbot::AnimaHooks::TradeOfferSnapshot> g_last_trade_snap;
+
+void OnTradeSnapshotDispatch(Playerbot::AnimaHooks::TradeOfferSnapshot const& snap)
+{
+    std::lock_guard<std::mutex> lk(g_trade_snap_mtx);
+    if (g_last_trade_snap.size() > 2048)
+        g_last_trade_snap.clear();
+    g_last_trade_snap[snap.bot_guid] = snap;
+}
+
+void ClearBotCombatStats(uint64 bot_guid)
+{
+    std::lock_guard<std::mutex> lk(g_combat_stats_mtx);
+    g_combat_stats.erase(bot_guid);
+}
+
+void AddAttackerUnique(BotCombatStats& st, uint64 attacker_guid)
+{
+    if (attacker_guid == 0 || st.attacker_guids.size() >= 16)
+        return;
+    if (std::find(st.attacker_guids.begin(), st.attacker_guids.end(), attacker_guid) == st.attacker_guids.end())
+        st.attacker_guids.push_back(attacker_guid);
 }
 
 std::string ClassSlug(uint8 cls)
@@ -108,8 +229,111 @@ Emote ResolveEmote(std::string const& name)
     if (name == "no")     return EMOTE_ONESHOT_NO;
     if (name == "shrug" || name == "question") return EMOTE_ONESHOT_QUESTION;
     if (name == "point")  return EMOTE_ONESHOT_POINT;
+    if (name == "applaud") return EMOTE_ONESHOT_APPLAUD;
+    if (name == "rude" || name == "glare") return EMOTE_ONESHOT_RUDE;
+    if (name == "flex")   return EMOTE_ONESHOT_FLEX;
     if (name == "thank" || name == "thanks") return EMOTE_ONESHOT_BOW;
     return EMOTE_ONESHOT_NONE;
+}
+
+uint32 PickRoleSpell(Player* player, std::string const& role);
+
+void EnrichPartyMeta(Playerbot::AnimaHooks::WorldEventNotice& ev, Player* player)
+{
+    if (!player)
+        return;
+    std::string const zname = LocalizedZoneName(player->GetZoneId());
+    if (!zname.empty())
+        ev.data_str.emplace_back("zone_name", zname);
+    if (Group* grp = player->GetGroup())
+    {
+        uint32 total = 0;
+        uint32 alive = 0;
+        bool has_human = false;
+        for (GroupReference const& ref : grp->GetMembers())
+        {
+            Player const* m = ref.GetSource();
+            if (!m)
+                continue;
+            ++total;
+            if (m->IsAlive())
+                ++alive;
+            if (m->IsInWorld() && !Playerbot::AnimaHooks::IsBotPlayer(m->GetGUID().GetCounter()))
+                has_human = true;
+        }
+        uint64 const gid = grp->GetGUID().GetCounter();
+        HodesAnima::Runtime::UpdateGroupHumanFlag(gid, has_human);
+        ev.data_int.emplace_back("group_id", int64(gid));
+        ev.data_int.emplace_back("party_has_human", has_human ? 1 : 0);
+        ev.data_int.emplace_back("party_alive_count", int64(alive));
+        ev.data_int.emplace_back("party_total_count", int64(total));
+    }
+    else
+    {
+        ev.data_int.emplace_back("group_id", 0);
+        ev.data_int.emplace_back("party_has_human", 0);
+        ev.data_int.emplace_back("party_alive_count", player->IsAlive() ? 1 : 0);
+        ev.data_int.emplace_back("party_total_count", 1);
+    }
+}
+
+void EmitToPartyBots(char const* event_name, Player* subject,
+                     std::function<void(Playerbot::AnimaHooks::WorldEventNotice&, Player*)> const& fill)
+{
+    if (!subject || !subject->GetGroup() || !HodesAnima::Runtime::HasActiveHook(event_name))
+        return;
+    Group* grp = subject->GetGroup();
+    uint32 total = 0;
+    uint32 alive = 0;
+    bool has_human = false;
+    for (GroupReference const& ref : grp->GetMembers())
+    {
+        Player const* m = ref.GetSource();
+        if (!m)
+            continue;
+        ++total;
+        if (m->IsAlive())
+            ++alive;
+        if (m->IsInWorld() && !Playerbot::AnimaHooks::IsBotPlayer(m->GetGUID().GetCounter()))
+            has_human = true;
+    }
+    uint64 const gid = grp->GetGUID().GetCounter();
+    HodesAnima::Runtime::UpdateGroupHumanFlag(gid, has_human);
+
+    uint64 const subject_guid = subject->GetGUID().GetCounter();
+    bool const subject_is_bot = Playerbot::AnimaHooks::IsBotPlayer(subject_guid);
+    std::string const subject_name = subject->GetName();
+    std::string const subject_class = ClassSlug(subject->GetClass());
+    std::string const zname = LocalizedZoneName(subject->GetZoneId());
+
+    for (GroupReference const& ref : grp->GetMembers())
+    {
+        Player* m = ref.GetSource();
+        if (!m || m == subject || !m->IsInWorld())
+            continue;
+        uint64 const m_guid = m->GetGUID().GetCounter();
+        if (!Playerbot::AnimaHooks::IsBotPlayer(m_guid))
+            continue;
+        if (m->GetMap() != subject->GetMap() || !m->IsWithinDistInMap(subject, 80.0f))
+            continue;
+        auto ev = MakePlayerNotice(event_name, m);
+        ev.data_int.emplace_back("group_id", int64(gid));
+        ev.data_int.emplace_back("party_has_human", has_human ? 1 : 0);
+        ev.data_int.emplace_back("party_alive_count", int64(alive));
+        ev.data_int.emplace_back("party_total_count", int64(total));
+        ev.data_int.emplace_back("subject_guid", int64(subject_guid));
+        ev.data_int.emplace_back("subject_is_bot", subject_is_bot ? 1 : 0);
+        ev.data_int.emplace_back("subject_level", int64(subject->GetLevel()));
+        ev.data_str.emplace_back("subject_name", subject_name);
+        ev.data_str.emplace_back("subject_class", subject_class);
+        if (!zname.empty())
+            ev.data_str.emplace_back("zone_name", zname);
+        ev.data_int.emplace_back("bot_can_resurrect", PickRoleSpell(m, "resurrect") > 0 ? 1 : 0);
+        ev.data_int.emplace_back("bot_is_alive", m->IsAlive() ? 1 : 0);
+        if (fill)
+            fill(ev, m);
+        HodesAnima::Runtime::EmitWorldEvent(ev);
+    }
 }
 
 uint32 PickRoleSpell(Player* player, std::string const& role)
@@ -548,6 +772,7 @@ public:
         Playerbot::AnimaHooks::RegisterRequiredCapabilitiesHook(&HodesAnima::Runtime::RequiredCapabilities);
         Playerbot::AnimaHooks::RegisterTickDecisionHook(&HodesAnima::Runtime::DecideTick);
         Playerbot::AnimaHooks::RegisterWorldEventHook(&HodesAnima::Runtime::EmitWorldEvent);
+        Playerbot::AnimaHooks::RegisterTradeSnapshotHook(&OnTradeSnapshotDispatch);
         Playerbot::AnimaHooks::RegisterSessionLifecycleHook(&OnSessionLifecycleDispatch);
         Playerbot::AnimaHooks::RegisterBridgeEventRouteHook(&HodesAnima::Transport::RouteBridgeEvent);
         Playerbot::AnimaHooks::RegisterBridgeReplyDrainHook(&HodesAnima::Transport::DrainBridgeReplies);
@@ -584,6 +809,7 @@ public:
         Playerbot::AnimaHooks::RegisterRequiredCapabilitiesHook(nullptr);
         Playerbot::AnimaHooks::RegisterTickDecisionHook(nullptr);
         Playerbot::AnimaHooks::RegisterWorldEventHook(nullptr);
+        Playerbot::AnimaHooks::RegisterTradeSnapshotHook(nullptr);
         Playerbot::AnimaHooks::RegisterSessionLifecycleHook(nullptr);
         Playerbot::AnimaHooks::RegisterBridgeEventRouteHook(nullptr);
         Playerbot::AnimaHooks::RegisterBridgeReplyDrainHook(nullptr);
@@ -647,10 +873,61 @@ public:
 #endif
     }
 
+    void OnLogin(Player* player, bool /*firstLogin*/) override
+    {
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+        if (!player)
+            return;
+        uint64 const guid = player->GetGUID().GetCounter();
+        bool const is_bot = Playerbot::AnimaHooks::IsBotPlayer(guid);
+        HodesAnima::Runtime::UpdatePlayerMeta(guid, player->GetName(), is_bot);
+        if (Group* grp = player->GetGroup())
+            RefreshGroupHumanFlag(grp);
+#else
+        (void)player;
+#endif
+    }
+
+    void OnLogout(Player* player) override
+    {
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+        if (!player)
+            return;
+        uint64 const guid = player->GetGUID().GetCounter();
+        HodesAnima::Runtime::RemovePlayerMeta(guid);
+        ClearBotCombatStats(guid);
+        {
+            std::lock_guard<std::mutex> lk(g_trade_snap_mtx);
+            g_last_trade_snap.erase(guid);
+        }
+#else
+        (void)player;
+#endif
+    }
+
     void OnEnterCombat(Player* player, Unit* enemy) override
     {
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
-        if (!player || !HodesAnima::Runtime::HasActiveHook("combat.enter"))
+        if (!player)
+            return;
+        uint64 const guid = player->GetGUID().GetCounter();
+        if (Playerbot::AnimaHooks::IsBotPlayer(guid) && HodesAnima::Runtime::HasActiveHook("combat.leave"))
+        {
+            std::lock_guard<std::mutex> lk(g_combat_stats_mtx);
+            if (g_combat_stats.size() > 4096)
+                g_combat_stats.clear();
+            auto& st = g_combat_stats[guid];
+            if (st.started_ms == 0)
+            {
+                st.started_ms = GameTime::GetGameTimeMS();
+                st.max_hp = std::max<uint32>(1u, player->GetMaxHealth());
+                st.min_hp_pct = int32((int64(player->GetHealth()) * 100) / st.max_hp);
+            }
+            if (enemy)
+                AddAttackerUnique(st, enemy->GetGUID().GetCounter());
+            st.was_in_danger = st.was_in_danger || st.min_hp_pct <= 30 || st.attacker_guids.size() >= 2;
+        }
+        if (!HodesAnima::Runtime::HasActiveHook("combat.enter"))
             return;
         auto ev = MakePlayerNotice("combat.enter", player);
         if (enemy)
@@ -667,9 +944,57 @@ public:
     void OnLeaveCombat(Player* player) override
     {
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
-        if (!player || !HodesAnima::Runtime::HasActiveHook("combat.leave"))
+        if (!player)
             return;
-        HodesAnima::Runtime::EmitWorldEvent(MakePlayerNotice("combat.leave", player));
+        uint64 const guid = player->GetGUID().GetCounter();
+        BotCombatStats st;
+        bool had_stats = false;
+        {
+            std::lock_guard<std::mutex> lk(g_combat_stats_mtx);
+            auto it = g_combat_stats.find(guid);
+            if (it != g_combat_stats.end())
+            {
+                st = std::move(it->second);
+                g_combat_stats.erase(it);
+                had_stats = true;
+            }
+        }
+        if (!HodesAnima::Runtime::HasActiveHook("combat.leave"))
+            return;
+        auto ev = MakePlayerNotice("combat.leave", player);
+        EnrichPartyMeta(ev, player);
+        if (had_stats && st.started_ms > 0)
+        {
+            uint32 const now_ms = GameTime::GetGameTimeMS();
+            uint32 const dur_s = (now_ms >= st.started_ms) ? (now_ms - st.started_ms) / 1000u : 0u;
+            int64 const dmg_pct = st.max_hp > 0 ? int64((st.total_damage_taken * 100u) / st.max_hp) : 0;
+            ev.data_int.emplace_back("combat_duration_s", int64(dur_s));
+            ev.data_int.emplace_back("distinct_enemies", int64(st.attacker_guids.size()));
+            ev.data_int.emplace_back("kills_in_combat", int64(st.kills_in_combat));
+            ev.data_int.emplace_back("damage_taken_pct", dmg_pct);
+            ev.data_int.emplace_back("min_hp_pct", int64(st.min_hp_pct));
+            ev.data_int.emplace_back("was_in_danger", st.was_in_danger ? 1 : 0);
+            if (st.saved_by_guid != 0 && !st.saved_by_name.empty())
+            {
+                ev.data_int.emplace_back("saved_by_guid", int64(st.saved_by_guid));
+                ev.data_str.emplace_back("saved_by_name", st.saved_by_name);
+                ev.data_int.emplace_back("saved_by_is_bot", st.saved_by_is_bot ? 1 : 0);
+                ev.data_str.emplace_back("saved_reason", st.saved_reason);
+                Player* savior = ObjectAccessor::FindPlayer(ObjectGuid::Create<HighGuid::Player>(st.saved_by_guid));
+                if (savior && savior->IsInWorld() && savior->GetMap() == player->GetMap())
+                {
+                    float const d = player->GetDistance(savior);
+                    ev.data_int.emplace_back("saved_by_distance_yd", int64(d));
+                    ev.data_int.emplace_back("saved_by_nearby", d <= 35.0f ? 1 : 0);
+                }
+                else
+                {
+                    ev.data_int.emplace_back("saved_by_distance_yd", -1);
+                    ev.data_int.emplace_back("saved_by_nearby", 0);
+                }
+            }
+        }
+        HodesAnima::Runtime::EmitWorldEvent(ev);
 #else
         (void)player;
 #endif
@@ -678,7 +1003,61 @@ public:
     void OnCreatureKill(Player* killer, Creature* killed) override
     {
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
-        if (!killer || !HodesAnima::Runtime::HasActiveHook("combat.creature_killed"))
+        if (!killer)
+            return;
+        uint64 const killer_guid = killer->GetGUID().GetCounter();
+        bool const killer_is_bot = Playerbot::AnimaHooks::IsBotPlayer(killer_guid);
+        if (killed && HodesAnima::Runtime::HasActiveHook("combat.leave"))
+        {
+            uint64 const killed_guid = killed->GetGUID().GetCounter();
+            std::vector<uint64> bump_guids;
+            if (killer_is_bot)
+                bump_guids.push_back(killer_guid);
+            if (Group* grp = killer->GetGroup())
+            {
+                for (GroupReference const& ref : grp->GetMembers())
+                {
+                    Player* m = ref.GetSource();
+                    if (!m || m == killer || !m->IsInWorld() || !m->IsInCombat())
+                        continue;
+                    uint64 const mg = m->GetGUID().GetCounter();
+                    if (Playerbot::AnimaHooks::IsBotPlayer(mg) && m->GetMap() == killer->GetMap() && m->IsWithinDistInMap(killer, 60.0f))
+                        bump_guids.push_back(mg);
+                }
+            }
+            Unit* victim_target = killed->GetVictim();
+            uint64 const victim_target_guid = (victim_target && victim_target->IsPlayer()) ? victim_target->GetGUID().GetCounter() : 0u;
+            std::lock_guard<std::mutex> lk(g_combat_stats_mtx);
+            for (uint64 g : bump_guids)
+            {
+                if (auto it = g_combat_stats.find(g); it != g_combat_stats.end())
+                    it->second.kills_in_combat += 1;
+            }
+            if (!killer_is_bot)
+            {
+                for (auto& [bot_guid, st] : g_combat_stats)
+                {
+                    if (!st.was_in_danger)
+                        continue;
+                    bool relevant = (bot_guid == victim_target_guid);
+                    if (!relevant)
+                        relevant = std::find(st.attacker_guids.begin(), st.attacker_guids.end(), killed_guid) != st.attacker_guids.end();
+                    if (!relevant)
+                        continue;
+                    Player* bp = ObjectAccessor::FindPlayer(ObjectGuid::Create<HighGuid::Player>(bot_guid));
+                    if (!bp || !bp->IsInWorld() || bp->GetMap() != killer->GetMap() || !bp->IsWithinDistInMap(killer, 45.0f))
+                        continue;
+                    if (st.saved_reason != "heal")
+                    {
+                        st.saved_by_guid = killer_guid;
+                        st.saved_by_name = killer->GetName();
+                        st.saved_by_is_bot = false;
+                        st.saved_reason = "kill";
+                    }
+                }
+            }
+        }
+        if (!HodesAnima::Runtime::HasActiveHook("combat.creature_killed"))
             return;
         auto ev = MakePlayerNotice("combat.creature_killed", killer);
         if (killed)
@@ -695,6 +1074,25 @@ public:
     void OnPVPKill(Player* killer, Player* killed) override
     {
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+        if (killed)
+        {
+            ClearBotCombatStats(killed->GetGUID().GetCounter());
+            if (HodesAnima::Runtime::HasActiveHook("life.died") &&
+                Playerbot::AnimaHooks::IsBotPlayer(killed->GetGUID().GetCounter()))
+            {
+                auto ev = MakePlayerNotice("life.died", killed);
+                ev.data_str.emplace_back("cause", "pvp");
+                if (killer)
+                    ev.data_str.emplace_back("killer", killer->GetName());
+                EnrichPartyMeta(ev, killed);
+                HodesAnima::Runtime::EmitWorldEvent(ev);
+            }
+            EmitToPartyBots("party.member_died", killed, [&](Playerbot::AnimaHooks::WorldEventNotice& ev, Player*) {
+                ev.data_str.emplace_back("cause", "pvp");
+                if (killer)
+                    ev.data_str.emplace_back("killer", killer->GetName());
+            });
+        }
         if (!killer || !HodesAnima::Runtime::HasActiveHook("combat.pvp_kill"))
             return;
         auto ev = MakePlayerNotice("combat.pvp_kill", killer);
@@ -709,13 +1107,30 @@ public:
     void OnPlayerKilledByCreature(Creature* killer, Player* killed) override
     {
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
-        if (!killed || !HodesAnima::Runtime::HasActiveHook("life.died"))
+        if (!killed)
             return;
-        auto ev = MakePlayerNotice("life.died", killed);
-        ev.data_str.emplace_back("cause", "creature");
-        if (killer)
-            ev.data_str.emplace_back("killer", killer->GetName());
-        HodesAnima::Runtime::EmitWorldEvent(ev);
+        ClearBotCombatStats(killed->GetGUID().GetCounter());
+        if (HodesAnima::Runtime::HasActiveHook("life.died") &&
+            Playerbot::AnimaHooks::IsBotPlayer(killed->GetGUID().GetCounter()))
+        {
+            auto ev = MakePlayerNotice("life.died", killed);
+            ev.data_str.emplace_back("cause", "creature");
+            if (killer)
+            {
+                ev.data_str.emplace_back("killer", killer->GetName());
+                ev.data_int.emplace_back("killer_is_elite", (killer->IsElite() || killer->isWorldBoss()) ? 1 : 0);
+            }
+            EnrichPartyMeta(ev, killed);
+            HodesAnima::Runtime::EmitWorldEvent(ev);
+        }
+        EmitToPartyBots("party.member_died", killed, [&](Playerbot::AnimaHooks::WorldEventNotice& ev, Player*) {
+            ev.data_str.emplace_back("cause", "creature");
+            if (killer)
+            {
+                ev.data_str.emplace_back("killer", killer->GetName());
+                ev.data_int.emplace_back("killer_is_elite", (killer->IsElite() || killer->isWorldBoss()) ? 1 : 0);
+            }
+        });
 #else
         (void)killer; (void)killed;
 #endif
@@ -724,12 +1139,22 @@ public:
     void OnEnvironmentalDeath(Player* player, uint8 type) override
     {
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
-        if (!player || !HodesAnima::Runtime::HasActiveHook("life.died"))
+        if (!player)
             return;
-        auto ev = MakePlayerNotice("life.died", player);
-        ev.data_str.emplace_back("cause", "environment");
-        ev.data_int.emplace_back("env_type", int64(type));
-        HodesAnima::Runtime::EmitWorldEvent(ev);
+        ClearBotCombatStats(player->GetGUID().GetCounter());
+        if (HodesAnima::Runtime::HasActiveHook("life.died") &&
+            Playerbot::AnimaHooks::IsBotPlayer(player->GetGUID().GetCounter()))
+        {
+            auto ev = MakePlayerNotice("life.died", player);
+            ev.data_str.emplace_back("cause", "environment");
+            ev.data_int.emplace_back("env_type", int64(type));
+            EnrichPartyMeta(ev, player);
+            HodesAnima::Runtime::EmitWorldEvent(ev);
+        }
+        EmitToPartyBots("party.member_died", player, [&](Playerbot::AnimaHooks::WorldEventNotice& ev, Player*) {
+            ev.data_str.emplace_back("cause", "environment");
+            ev.data_int.emplace_back("env_type", int64(type));
+        });
 #else
         (void)player; (void)type;
 #endif
@@ -740,7 +1165,9 @@ public:
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
         if (!player || !HodesAnima::Runtime::HasActiveHook("life.resurrected"))
             return;
-        HodesAnima::Runtime::EmitWorldEvent(MakePlayerNotice("life.resurrected", player));
+        auto ev = MakePlayerNotice("life.resurrected", player);
+        EnrichPartyMeta(ev, player);
+        HodesAnima::Runtime::EmitWorldEvent(ev);
 #else
         (void)player;
 #endif
@@ -749,12 +1176,20 @@ public:
     void OnLevelChanged(Player* player, uint8 oldLevel) override
     {
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
-        if (!player || !HodesAnima::Runtime::HasActiveHook("life.level_up"))
+        if (!player)
             return;
-        auto ev = MakePlayerNotice("life.level_up", player);
-        ev.data_int.emplace_back("old_level", int64(oldLevel));
-        ev.data_int.emplace_back("new_level", int64(player->GetLevel()));
-        HodesAnima::Runtime::EmitWorldEvent(ev);
+        if (HodesAnima::Runtime::HasActiveHook("life.level_up"))
+        {
+            auto ev = MakePlayerNotice("life.level_up", player);
+            ev.data_int.emplace_back("old_level", int64(oldLevel));
+            ev.data_int.emplace_back("new_level", int64(player->GetLevel()));
+            EnrichPartyMeta(ev, player);
+            HodesAnima::Runtime::EmitWorldEvent(ev);
+        }
+        EmitToPartyBots("party.member_level_up", player, [&](Playerbot::AnimaHooks::WorldEventNotice& ev, Player*) {
+            ev.data_int.emplace_back("old_level", int64(oldLevel));
+            ev.data_int.emplace_back("new_level", int64(player->GetLevel()));
+        });
 #else
         (void)player; (void)oldLevel;
 #endif
@@ -791,11 +1226,33 @@ public:
     void OnLootItem(Player* player, Item* item) override
     {
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
-        if (!player || !item || !HodesAnima::Runtime::HasActiveHook("world.loot_item"))
+        if (!player || !item)
             return;
-        auto ev = MakePlayerNotice("world.loot_item", player);
-        ev.data_int.emplace_back("item_entry", int64(item->GetEntry()));
-        HodesAnima::Runtime::EmitWorldEvent(ev);
+        ItemTemplate const* tmpl = item->GetTemplate();
+        uint32 const quality = tmpl ? uint32(tmpl->GetQuality()) : 0u;
+        uint32 const item_class = tmpl ? uint32(tmpl->GetClass()) : 0u;
+        std::string const item_name = tmpl ? tmpl->GetName(sWorld->GetDefaultDbcLocale()) : std::string{};
+        if (HodesAnima::Runtime::HasActiveHook("world.loot_item"))
+        {
+            auto ev = MakePlayerNotice("world.loot_item", player);
+            ev.data_int.emplace_back("item_entry", int64(item->GetEntry()));
+            ev.data_int.emplace_back("item_quality", int64(quality));
+            ev.data_int.emplace_back("item_class", int64(item_class));
+            if (!item_name.empty())
+                ev.data_str.emplace_back("item_name", item_name);
+            EnrichPartyMeta(ev, player);
+            HodesAnima::Runtime::EmitWorldEvent(ev);
+        }
+        if (quality >= ITEM_QUALITY_UNCOMMON && player->GetGroup())
+        {
+            EmitToPartyBots("party.member_loot_rare", player, [&](Playerbot::AnimaHooks::WorldEventNotice& ev, Player*) {
+                ev.data_int.emplace_back("item_entry", int64(item->GetEntry()));
+                ev.data_int.emplace_back("item_quality", int64(quality));
+                ev.data_int.emplace_back("item_class", int64(item_class));
+                if (!item_name.empty())
+                    ev.data_str.emplace_back("item_name", item_name);
+            });
+        }
 #else
         (void)player; (void)item;
 #endif
@@ -817,6 +1274,13 @@ public:
         auto ev = MakePlayerNotice(ev_name, player);
         ev.data_int.emplace_back("quest_id", int64(questId));
         ev.data_int.emplace_back("status", int64(st));
+        if (Quest const* q = sObjectMgr->GetQuestTemplate(questId))
+            ev.data_int.emplace_back("quest_level", int64(q->GetClassicQuestLevel()));
+        std::string const qtitle = LocalizedQuestTitleHodes(questId);
+        if (!qtitle.empty())
+            ev.data_str.emplace_back("quest_title", qtitle);
+        ev.data_int.emplace_back("shareable", (st == QUEST_STATUS_INCOMPLETE && player->CanShareQuest(questId)) ? 1 : 0);
+        EnrichPartyMeta(ev, player);
         HodesAnima::Runtime::EmitWorldEvent(ev);
 #else
         (void)player; (void)questId;
@@ -856,6 +1320,14 @@ public:
             return;
         auto ev = MakePlayerNotice("spell.learned", player);
         ev.data_int.emplace_back("spell_id", int64(spellId));
+        if (SpellInfo const* si = sSpellMgr->GetSpellInfo(spellId, DIFFICULTY_NONE))
+        {
+            std::string const sname = LocalizedSpellNameHodes(si);
+            if (!sname.empty())
+                ev.data_str.emplace_back("spell_name", sname);
+            ev.data_int.emplace_back("is_passive", si->IsPassive() ? 1 : 0);
+        }
+        EnrichPartyMeta(ev, player);
         HodesAnima::Runtime::EmitWorldEvent(ev);
 #else
         (void)player; (void)spellId;
@@ -871,6 +1343,10 @@ public:
         ev.data_int.emplace_back("skill_id", int64(skillId));
         ev.data_int.emplace_back("old_val", int64(oldValue));
         ev.data_int.emplace_back("new_val", int64(newValue));
+        std::string const skname = LocalizedSkillNameHodes(skillId);
+        if (!skname.empty())
+            ev.data_str.emplace_back("skill_name", skname);
+        EnrichPartyMeta(ev, player);
         HodesAnima::Runtime::EmitWorldEvent(ev);
 #else
         (void)player; (void)skillId; (void)oldValue; (void)newValue;
@@ -884,10 +1360,209 @@ public:
             return;
         auto ev = MakePlayerNotice("social.duel_requested", target);
         if (challenger)
+        {
             ev.data_str.emplace_back("challenger", challenger->GetName());
+            ev.data_int.emplace_back("challenger_is_bot", Playerbot::AnimaHooks::IsBotPlayer(challenger->GetGUID().GetCounter()) ? 1 : 0);
+            ev.data_int.emplace_back("challenger_level", int64(challenger->GetLevel()));
+        }
+        EnrichPartyMeta(ev, target);
         HodesAnima::Runtime::EmitWorldEvent(ev);
 #else
         (void)target; (void)challenger;
+#endif
+    }
+
+    void OnDuelEnd(Player* winner, Player* loser, DuelCompleteType type) override
+    {
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+        if (!HodesAnima::Runtime::HasActiveHook("social.duel_ended"))
+            return;
+        auto emit_side = [&](Player* self, Player* opp, bool won) {
+            if (!self || !Playerbot::AnimaHooks::IsBotPlayer(self->GetGUID().GetCounter()))
+                return;
+            auto ev = MakePlayerNotice("social.duel_ended", self);
+            ev.data_int.emplace_back("won", won ? 1 : 0);
+            ev.data_int.emplace_back("duel_type", int64(type));
+            if (opp)
+            {
+                ev.data_str.emplace_back("opponent_name", opp->GetName());
+                ev.data_int.emplace_back("opponent_is_bot", Playerbot::AnimaHooks::IsBotPlayer(opp->GetGUID().GetCounter()) ? 1 : 0);
+            }
+            EnrichPartyMeta(ev, self);
+            HodesAnima::Runtime::EmitWorldEvent(ev);
+        };
+        emit_side(winner, loser, true);
+        emit_side(loser, winner, false);
+#else
+        (void)winner; (void)loser; (void)type;
+#endif
+    }
+
+    void OnTradeCompleted(Player* player, Player* trader) override
+    {
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+        if (!player || !trader || !HodesAnima::Runtime::HasActiveHook("trade.item_received"))
+            return;
+        auto emit_for_bot = [&](Player* bot, Player* partner) {
+            uint64 const bguid = bot->GetGUID().GetCounter();
+            uint64 const pguid = partner->GetGUID().GetCounter();
+            if (!Playerbot::AnimaHooks::IsBotPlayer(bguid))
+                return;
+            Playerbot::AnimaHooks::TradeOfferSnapshot snap;
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lk(g_trade_snap_mtx);
+                auto it = g_last_trade_snap.find(bguid);
+                if (it != g_last_trade_snap.end())
+                {
+                    snap = std::move(it->second);
+                    g_last_trade_snap.erase(it);
+                    found = true;
+                }
+            }
+            if (!found || snap.partner_guid != pguid)
+                return;
+            if (snap.items_received.empty() && snap.copper_received == 0)
+                return;
+
+            std::string items_joined;
+            std::size_t const max_show = std::min<std::size_t>(4, snap.items_received.size());
+            for (std::size_t i = 0; i < max_show; ++i)
+            {
+                if (i > 0)
+                    items_joined += ", ";
+                items_joined += snap.items_received[i];
+            }
+
+            auto ev = MakePlayerNotice("trade.item_received", bot);
+            ev.data_str.emplace_back("partner_name", partner->GetName());
+            ev.data_str.emplace_back("items_received", items_joined);
+            ev.data_int.emplace_back("partner_guid", int64(pguid));
+            ev.data_int.emplace_back("partner_is_bot", Playerbot::AnimaHooks::IsBotPlayer(pguid) ? 1 : 0);
+            ev.data_int.emplace_back("items_received_count", int64(snap.items_received.size()));
+            ev.data_int.emplace_back("items_given_count", int64(snap.items_given.size()));
+            ev.data_int.emplace_back("copper_received", int64(snap.copper_received));
+            ev.data_int.emplace_back("copper_given", int64(snap.copper_given));
+            ev.data_int.emplace_back("is_gift", (snap.items_given.empty() && snap.copper_given == 0) ? 1 : 0);
+            ev.data_int.emplace_back("has_upgrade", snap.has_upgrade ? 1 : 0);
+            ev.data_int.emplace_back("max_quality", int64(snap.max_quality_received));
+            EnrichPartyMeta(ev, bot);
+            HodesAnima::Runtime::EmitWorldEvent(ev);
+        };
+        emit_for_bot(player, trader);
+        emit_for_bot(trader, player);
+#else
+        (void)player; (void)trader;
+#endif
+    }
+};
+
+class hodes_anima_unit : public UnitScript
+{
+public:
+    hodes_anima_unit() : UnitScript("hodes_anima_unit") { }
+
+    void OnDamage(Unit* attacker, Unit* victim, uint32& damage) override
+    {
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+        if (damage == 0 || !HodesAnima::Runtime::HasActiveHook("combat.leave"))
+            return;
+        if (victim && victim->IsPlayer())
+        {
+            uint64 const vguid = victim->GetGUID().GetCounter();
+            if (Playerbot::AnimaHooks::IsBotPlayer(vguid))
+            {
+                std::lock_guard<std::mutex> lk(g_combat_stats_mtx);
+                if (g_combat_stats.size() > 4096)
+                    g_combat_stats.clear();
+                auto& st = g_combat_stats[vguid];
+                if (st.started_ms == 0)
+                {
+                    st.started_ms = GameTime::GetGameTimeMS();
+                    st.max_hp = std::max<uint32>(1u, victim->GetMaxHealth());
+                }
+                st.total_damage_taken += damage;
+                uint64 const hp_after = victim->GetHealth() > damage ? (victim->GetHealth() - damage) : 0u;
+                int32 const pct_after = int32((hp_after * 100u) / std::max<uint32>(1u, st.max_hp));
+                if (pct_after < st.min_hp_pct)
+                    st.min_hp_pct = pct_after;
+                if (attacker)
+                    AddAttackerUnique(st, attacker->GetGUID().GetCounter());
+                st.was_in_danger = st.was_in_danger || st.min_hp_pct <= 30 || st.attacker_guids.size() >= 2;
+            }
+        }
+        if (attacker && attacker->IsPlayer() && victim && !victim->IsPlayer())
+        {
+            uint64 const hguid = attacker->GetGUID().GetCounter();
+            if (Playerbot::AnimaHooks::IsBotPlayer(hguid))
+                return;
+            Unit* mob_target = victim->GetVictim();
+            if (!mob_target || !mob_target->IsPlayer())
+                return;
+            uint64 const bguid = mob_target->GetGUID().GetCounter();
+            if (!Playerbot::AnimaHooks::IsBotPlayer(bguid))
+                return;
+            uint64 const mob_max_hp = victim->GetMaxHealth();
+            int32 const bot_hp_pct = mob_target->GetMaxHealth() > 0
+                ? int32((int64(mob_target->GetHealth()) * 100) / mob_target->GetMaxHealth()) : 100;
+            std::lock_guard<std::mutex> lk(g_combat_stats_mtx);
+            auto it = g_combat_stats.find(bguid);
+            if (it == g_combat_stats.end())
+                return;
+            auto& st = it->second;
+            if (bot_hp_pct <= 30 || st.was_in_danger || st.attacker_guids.size() >= 2)
+            {
+                st.was_in_danger = true;
+                st.human_assist_dmg[hguid] += damage;
+                if (mob_max_hp > 0 && st.human_assist_dmg[hguid] * 5u >= mob_max_hp && st.saved_by_guid == 0)
+                {
+                    st.saved_by_guid = hguid;
+                    st.saved_by_name = attacker->GetName();
+                    st.saved_by_is_bot = false;
+                    st.saved_reason = "assist";
+                }
+            }
+        }
+#else
+        (void)attacker; (void)victim; (void)damage;
+#endif
+    }
+
+    void OnHealOutcome(Unit* healer, Unit* target, uint32 /*spellId*/, uint32 /*raw*/, uint32 effective) override
+    {
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+        if (effective == 0 || !HodesAnima::Runtime::HasActiveHook("combat.leave"))
+            return;
+        if (!healer || !target || healer == target || !healer->IsPlayer() || !target->IsPlayer() || !target->IsInCombat())
+            return;
+        uint64 const hguid = healer->GetGUID().GetCounter();
+        uint64 const bguid = target->GetGUID().GetCounter();
+        if (Playerbot::AnimaHooks::IsBotPlayer(hguid) || !Playerbot::AnimaHooks::IsBotPlayer(bguid))
+            return;
+        uint32 const max_hp = std::max<uint32>(1u, target->GetMaxHealth());
+        if (uint64(effective) * 10u < max_hp)
+            return;
+        uint64 const pre_hp = target->GetHealth() > effective ? (target->GetHealth() - effective) : 0u;
+        int32 const pre_pct = int32((pre_hp * 100u) / max_hp);
+        std::lock_guard<std::mutex> lk(g_combat_stats_mtx);
+        auto& st = g_combat_stats[bguid];
+        if (st.started_ms == 0)
+        {
+            st.started_ms = GameTime::GetGameTimeMS();
+            st.max_hp = max_hp;
+        }
+        if (pre_pct <= 30 || st.was_in_danger || st.attacker_guids.size() >= 2)
+        {
+            if (pre_pct < st.min_hp_pct)
+                st.min_hp_pct = pre_pct;
+            st.was_in_danger = true;
+            st.saved_by_guid = hguid;
+            st.saved_by_name = healer->GetName();
+            st.saved_by_is_bot = false;
+            st.saved_reason = "heal";
+        }
+#else
+        (void)healer; (void)target; (void)effective;
 #endif
     }
 };
@@ -919,16 +1594,32 @@ public:
     }
 
     void OnInviteMember(Group* group, ObjectGuid guid) override { EmitForLeader("group.invited", group, guid); }
-    void OnAddMember(Group* group, ObjectGuid guid) override    { EmitForLeader("group.member_joined", group, guid); }
+    void OnAddMember(Group* group, ObjectGuid guid) override
+    {
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+        RefreshGroupHumanFlag(group);
+#endif
+        EmitForLeader("group.member_joined", group, guid);
+    }
     void OnRemoveMember(Group* group, ObjectGuid guid, RemoveMethod /*method*/, ObjectGuid /*kicker*/, char const* /*reason*/) override
     {
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+        RefreshGroupHumanFlag(group);
+#endif
         EmitForLeader("group.member_left", group, guid);
     }
     void OnChangeLeader(Group* group, ObjectGuid newLeaderGuid, ObjectGuid /*oldLeaderGuid*/) override
     {
         EmitForLeader("group.leader_changed", group, newLeaderGuid);
     }
-    void OnDisband(Group* group) override { EmitForLeader("group.disbanded", group); }
+    void OnDisband(Group* group) override
+    {
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+        if (group)
+            HodesAnima::Runtime::RemoveGroupHumanFlag(group->GetGUID().GetCounter());
+#endif
+        EmitForLeader("group.disbanded", group);
+    }
 };
 
 class hodes_anima_commandscript : public CommandScript
@@ -1121,6 +1812,7 @@ void AddSC_hodes_anima()
 {
     new hodes_anima_world();
     new hodes_anima_player();
+    new hodes_anima_unit();
     new hodes_anima_group();
     new hodes_anima_commandscript();
 }

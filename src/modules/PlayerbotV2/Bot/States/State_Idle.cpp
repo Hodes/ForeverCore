@@ -23355,8 +23355,28 @@ bool AnimaIdleTickAndPerception(BotAI& ai, BotSnapshotView const& s, GroupSnapsh
 {
     uint64 const key = s.guid().GetCounter();
     uint32 const now = s.published_at_ms();
+    uint64 const group_id = (s.in_group() || g.exists()) ? s.group_guid().GetCounter() : 0u;
     float bx, by, bz;
     s.position(bx, by, bz);
+
+    auto is_in_my_group = [&](ObjectGuid const& target_guid) -> bool {
+        if (!g.exists()) return false;
+        if (auto const* members = g.members())
+        {
+            for (auto const& m : *members)
+                if (m.guid == target_guid)
+                    return true;
+        }
+        return false;
+    };
+
+    auto find_friend_entry = [&](ObjectGuid const& giver_guid) -> uint32 {
+        if (giver_guid.IsEmpty()) return 0u;
+        for (auto const& f : s.raw().combat.nearby_friends)
+            if (f.guid == giver_guid)
+                return f.entry;
+        return 0u;
+    };
 
     if (AnimaHooks::HasActiveHook("world.entity_encounter"))
     {
@@ -23374,6 +23394,37 @@ bool AnimaIdleTickAndPerception(BotAI& ai, BotSnapshotView const& s, GroupSnapsh
             ev.data_int.emplace_back("target_guid", int64(f.guid.GetCounter()));
             ev.data_int.emplace_back("is_player", 1);
             ev.data_int.emplace_back("distance_yd", int64(std::sqrt(dx * dx + dy * dy)));
+            ev.data_int.emplace_back("target_is_bot", AnimaHooks::IsBotPlayer(f.guid.GetCounter()) ? 1 : 0);
+            ev.data_int.emplace_back("target_level", int64(f.level));
+            ev.data_int.emplace_back("target_hp_pct", f.max_hp > 0 ? int64((int64(f.hp) * 100) / f.max_hp) : 100);
+            ev.data_int.emplace_back("group_id", int64(group_id));
+            ev.data_int.emplace_back("in_party_with_target", is_in_my_group(f.guid) ? 1 : 0);
+            AnimaHooks::NotifyWorldEvent(ev);
+            break;
+        }
+    }
+
+    if (AnimaHooks::HasActiveHook("world.danger_spotted") && !s.is_in_instance())
+    {
+        for (auto const& u : s.nearby_enemies())
+        {
+            if (!u.hostile || u.player_owned || u.player_summoned || u.is_player) continue;
+            if (!u.is_elite_or_rare && !u.is_boss_rank && int32(u.level) < int32(s.level()) + 5) continue;
+            float const dx = u.x - bx, dy = u.y - by;
+            if (dx * dx + dy * dy > 40.f * 40.f) continue;
+            if (!AnimaEdgeReady(key, "danger", u.entry, now, 180000u)) continue;
+            AnimaHooks::WorldEventNotice ev;
+            ev.event_name = "world.danger_spotted";
+            ev.bot_guid = key; ev.bot_name = s.name(); ev.bot_class = IdleAnimaClassSlug(s.cls());
+            ev.level = s.level(); ev.hp_pct = s.hp_pct(); ev.mana_pct = s.power_pct(POWER_MANA);
+            ev.in_group = s.in_group() || g.exists(); ev.is_bot = true;
+            ev.data_int.emplace_back("enemy_entry", int64(u.entry));
+            ev.data_int.emplace_back("enemy_level", int64(u.level));
+            ev.data_int.emplace_back("level_diff", int64(u.level) - int64(s.level()));
+            ev.data_int.emplace_back("is_elite_or_rare", u.is_elite_or_rare ? 1 : 0);
+            ev.data_int.emplace_back("is_boss_rank", u.is_boss_rank ? 1 : 0);
+            ev.data_int.emplace_back("distance_yd", int64(std::sqrt(dx * dx + dy * dy)));
+            ev.data_int.emplace_back("group_id", int64(group_id));
             AnimaHooks::NotifyWorldEvent(ev);
             break;
         }
@@ -23383,9 +23434,22 @@ bool AnimaIdleTickAndPerception(BotAI& ai, BotSnapshotView const& s, GroupSnapsh
     {
         for (auto const& o : s.nearby_objects())
         {
+            if (o.go_type != 3 && !o.key_chest && o.gather_skill == 0) continue;
             float const dx = o.x - bx, dy = o.y - by;
             if (dx * dx + dy * dy > 30.f * 30.f) continue;
             if (!AnimaEdgeReady(key, "obj", o.entry, now, 120000u)) continue;
+            int64 bot_gather_skill = 0;
+            if (o.gather_skill > 0)
+            {
+                for (auto const& sk : s.skills())
+                {
+                    if (sk.skill_id == o.gather_skill)
+                    {
+                        bot_gather_skill = int64(sk.value);
+                        break;
+                    }
+                }
+            }
             AnimaHooks::WorldEventNotice ev;
             ev.event_name = "world.object_seen";
             ev.bot_guid = key; ev.bot_name = s.name(); ev.bot_class = IdleAnimaClassSlug(s.cls());
@@ -23393,6 +23457,13 @@ bool AnimaIdleTickAndPerception(BotAI& ai, BotSnapshotView const& s, GroupSnapsh
             ev.in_group = s.in_group() || g.exists(); ev.is_bot = true;
             ev.data_int.emplace_back("object_entry", int64(o.entry));
             ev.data_int.emplace_back("go_type", int64(o.go_type));
+            ev.data_int.emplace_back("gather_skill", int64(o.gather_skill));
+            ev.data_int.emplace_back("gather_req", int64(o.gather_req));
+            ev.data_int.emplace_back("gather_ready", o.gather_ready ? 1 : 0);
+            ev.data_int.emplace_back("key_chest", o.key_chest ? 1 : 0);
+            ev.data_int.emplace_back("bot_gather_skill", bot_gather_skill);
+            ev.data_int.emplace_back("distance_yd", int64(std::sqrt(dx * dx + dy * dy)));
+            ev.data_int.emplace_back("group_id", int64(group_id));
             AnimaHooks::NotifyWorldEvent(ev);
             break;
         }
@@ -23402,7 +23473,7 @@ bool AnimaIdleTickAndPerception(BotAI& ai, BotSnapshotView const& s, GroupSnapsh
     {
         for (auto const& a : s.raw().auras.own_auras)
         {
-            if (a.caster.IsEmpty() || a.caster == s.guid()) continue;
+            if (a.is_harmful || a.caster.IsEmpty() || a.caster == s.guid()) continue;
             if (!AnimaEdgeReady(key, "buff", a.spell_id, now, 60000u)) continue;
             AnimaHooks::WorldEventNotice ev;
             ev.event_name = "buff.received";
@@ -23411,6 +23482,10 @@ bool AnimaIdleTickAndPerception(BotAI& ai, BotSnapshotView const& s, GroupSnapsh
             ev.in_group = s.in_group() || g.exists(); ev.is_bot = true;
             ev.data_int.emplace_back("spell_id", int64(a.spell_id));
             ev.data_int.emplace_back("caster_guid", int64(a.caster.GetCounter()));
+            ev.data_int.emplace_back("remaining_ms", int64(a.remaining.count()));
+            ev.data_int.emplace_back("caster_is_player", a.caster.IsPlayer() ? 1 : 0);
+            ev.data_int.emplace_back("caster_is_bot", AnimaHooks::IsBotPlayer(a.caster.GetCounter()) ? 1 : 0);
+            ev.data_int.emplace_back("group_id", int64(group_id));
             AnimaHooks::NotifyWorldEvent(ev);
             break;
         }
@@ -23427,6 +23502,28 @@ bool AnimaIdleTickAndPerception(BotAI& ai, BotSnapshotView const& s, GroupSnapsh
             ev.level = s.level(); ev.hp_pct = s.hp_pct(); ev.mana_pct = s.power_pct(POWER_MANA);
             ev.in_group = s.in_group() || g.exists(); ev.is_bot = true;
             ev.data_int.emplace_back("quest_id", int64(qo.quest_id));
+            ev.data_int.emplace_back("giver_guid", int64(qo.giver.GetCounter()));
+            ev.data_int.emplace_back("giver_entry", int64(find_friend_entry(qo.giver)));
+            ev.data_int.emplace_back("group_id", int64(group_id));
+            AnimaHooks::NotifyWorldEvent(ev);
+            break;
+        }
+    }
+
+    if (AnimaHooks::HasActiveHook("quest.turnin_available"))
+    {
+        for (auto const& qt : s.quest_turnins())
+        {
+            if (!AnimaEdgeReady(key, "qturn", qt.quest_id, now, 180000u)) continue;
+            AnimaHooks::WorldEventNotice ev;
+            ev.event_name = "quest.turnin_available";
+            ev.bot_guid = key; ev.bot_name = s.name(); ev.bot_class = IdleAnimaClassSlug(s.cls());
+            ev.level = s.level(); ev.hp_pct = s.hp_pct(); ev.mana_pct = s.power_pct(POWER_MANA);
+            ev.in_group = s.in_group() || g.exists(); ev.is_bot = true;
+            ev.data_int.emplace_back("quest_id", int64(qt.quest_id));
+            ev.data_int.emplace_back("giver_guid", int64(qt.giver.GetCounter()));
+            ev.data_int.emplace_back("giver_entry", int64(find_friend_entry(qt.giver)));
+            ev.data_int.emplace_back("group_id", int64(group_id));
             AnimaHooks::NotifyWorldEvent(ev);
             break;
         }

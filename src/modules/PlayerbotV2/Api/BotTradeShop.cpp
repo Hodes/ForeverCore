@@ -4,6 +4,7 @@
 #include "BotItemScorer.h"
 #include "BotTrade.h"
 #include "PlayerbotAPI.h"
+#include "PlayerbotAnimaHooks.h"
 #include "AuctionHouseMgr.h"
 #include "GameTime.h"
 #include "Item.h"
@@ -739,6 +740,40 @@ Result Step(Player* bot, TradeData* mine, TradeData* his, bool gift_ok, bool fro
         }
         case BotTrade::Act::Accept:
         {
+            if (AnimaHooks::HasActiveHook("trade.item_received"))
+            {
+                AnimaHooks::TradeOfferSnapshot snap;
+                snap.bot_guid = bot->GetGUID().GetCounter();
+                snap.partner_guid = partner->GetGUID().GetCounter();
+                snap.copper_received = his->GetMoney();
+                snap.copper_given = mine->GetMoney();
+                for (uint8 i = 0; i < TRADE_SLOT_TRADED_COUNT; ++i)
+                {
+                    if (Item* it = his->GetItem(TradeSlots(i)))
+                    {
+                        if (ItemTemplate const* t = it->GetTemplate())
+                        {
+                            snap.max_quality_received = std::max(snap.max_quality_received, uint32(t->GetQuality()));
+                            std::string label = NameOf(t);
+                            if (it->GetCount() > 1)
+                                label += " x" + std::to_string(it->GetCount());
+                            snap.items_received.push_back(std::move(label));
+                        }
+                    }
+                    if (Item* it = mine->GetItem(TradeSlots(i)))
+                    {
+                        if (ItemTemplate const* t = it->GetTemplate())
+                            snap.items_given.push_back(NameOf(t));
+                    }
+                }
+                for (BotTrade::Line const& l : v.his)
+                    if (l.upgrade || l.later)
+                    {
+                        snap.has_upgrade = true;
+                        break;
+                    }
+                AnimaHooks::NotifyTradeSnapshot(snap);
+            }
             WorldPacket data(CMSG_ACCEPT_TRADE);
             data << uint32(his->GetServerStateIndex());
             WorldPackets::Trade::AcceptTrade accept(std::move(data));

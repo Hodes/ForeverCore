@@ -2333,11 +2333,23 @@ void WriteMoment(ConfigReader::BridgeConfig const& cfg, Moment const& m, uint32 
     if (!bot || !bot->IsInWorld())
         return;
     Player* to = MomentListener(bot);
+    char const* channel = "party";
     if (!to)
-        return;
-    // A raid of more than 15 hears its bots in raid chat (Bot/Raid/RaidVoice.h): party chat there reaches only the bot's sub-group.
-    Group const* group = bot->GetGroup();
-    char const* const channel = group && group->GetMembersCount() > Raid::kRaidVoiceGroupSize ? "raid" : "party";
+    {
+        if (m.what.rfind("solo_", 0) == 0)
+        {
+            to = BridgeHodesExt::FindNearestRealPlayer(bot, 35.0f);
+            channel = "say";
+        }
+        if (!to)
+            return;
+    }
+    else
+    {
+        // A raid of more than 15 hears its bots in raid chat (Bot/Raid/RaidVoice.h): party chat there reaches only the bot's sub-group.
+        Group const* group = bot->GetGroup();
+        channel = group && group->GetMembersCount() > Raid::kRaidVoiceGroupSize ? "raid" : "party";
+    }
     Event e;
     e.type = "moment";
     FillBot(e, bot, 0);

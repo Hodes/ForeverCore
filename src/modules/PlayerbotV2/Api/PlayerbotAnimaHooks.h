@@ -178,6 +178,18 @@ struct WorldEventNotice
     std::vector<std::pair<std::string, int64>> data_int;
 };
 
+struct TradeOfferSnapshot
+{
+    uint64 bot_guid = 0;
+    uint64 partner_guid = 0;
+    uint64 copper_received = 0;
+    uint64 copper_given = 0;
+    uint32 max_quality_received = 0;
+    bool has_upgrade = false;
+    std::vector<std::string> items_received;
+    std::vector<std::string> items_given;
+};
+
 struct DecisionVerdict
 {
     DecisionKind kind = DecisionKind::Default;
@@ -261,6 +273,7 @@ using HasActiveHookFn = bool(*)(char const* hook_name);
 using RequiredCapabilitiesFn = uint32(*)(char const* hook_name);
 using TickDecisionFn = TickVerdict(*)(TickQuery const& q);
 using WorldEventFn = void(*)(WorldEventNotice const& ev);
+using TradeSnapshotFn = void(*)(TradeOfferSnapshot const& snap);
 using QueueMomentBridgeFn = bool(*)(uint64 bot_guid, std::string const& what, std::string const& detail,
                                     std::string const& example, bool& out_moments_on);
 using IsBotPlayerFn = bool(*)(uint64 bot_guid);
@@ -307,6 +320,9 @@ TickVerdict QueryTickDecision(TickQuery const& q);
 void RegisterWorldEventHook(WorldEventFn fn);
 bool HasWorldEventHook();
 void NotifyWorldEvent(WorldEventNotice const& ev);
+
+void RegisterTradeSnapshotHook(TradeSnapshotFn fn);
+void NotifyTradeSnapshot(TradeOfferSnapshot const& snap);
 
 void RegisterQueueMomentBridgeHook(QueueMomentBridgeFn fn);
 bool QueueMomentBridge(uint64 bot_guid, std::string const& what, std::string const& detail,

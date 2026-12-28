@@ -3,7 +3,14 @@
 #include "Transport/GrpcClient.h"
 
 #include "Config.h"
+#include "CreatureData.h"
+#include "GameObjectData.h"
 #include "Log.h"
+#include "ObjectMgr.h"
+#include "QuestDef.h"
+#include "SpellInfo.h"
+#include "SpellMgr.h"
+#include "World.h"
 
 #include <algorithm>
 #include <array>
@@ -277,6 +284,170 @@ std::unordered_set<uint64> g_tick_inflight;
 
 std::mutex g_effects_mtx;
 std::deque<PendingWorldEffect> g_pending_effects;
+
+struct CachedPlayerMeta
+{
+    std::string name;
+    bool is_bot = false;
+};
+
+std::shared_mutex g_meta_mtx;
+std::unordered_map<uint64, CachedPlayerMeta> g_player_meta;
+std::unordered_map<uint64, bool> g_group_has_human;
+
+std::string LocalizedQuestTitleStatic(uint32 quest_id)
+{
+    if (quest_id == 0)
+        return {};
+    Quest const* qt = sObjectMgr->GetQuestTemplate(quest_id);
+    if (!qt)
+        return {};
+    std::string title = qt->GetLogTitle();
+    if (QuestTemplateLocale const* ql = sObjectMgr->GetQuestLocale(quest_id))
+        ObjectMgr::GetLocaleString(ql->LogTitle, sWorld->GetDefaultDbcLocale(), title);
+    return title;
+}
+
+std::string LocalizedCreatureNameStatic(uint32 entry)
+{
+    if (entry == 0)
+        return {};
+    CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(entry);
+    if (!ct)
+        return {};
+    std::string name = ct->Name;
+    if (CreatureLocale const* cl = sObjectMgr->GetCreatureLocale(entry))
+        ObjectMgr::GetLocaleString(cl->Name, sWorld->GetDefaultDbcLocale(), name);
+    return name;
+}
+
+std::string LocalizedGameObjectNameStatic(uint32 entry)
+{
+    if (entry == 0)
+        return {};
+    GameObjectTemplate const* tmpl = sObjectMgr->GetGameObjectTemplate(entry);
+    if (!tmpl)
+        return {};
+    std::string name = tmpl->name;
+    if (GameObjectLocale const* gl = sObjectMgr->GetGameObjectLocale(entry))
+        ObjectMgr::GetLocaleString(gl->Name, sWorld->GetDefaultDbcLocale(), name);
+    return name;
+}
+
+std::string LocalizedSpellNameStatic(SpellInfo const* si)
+{
+    if (!si || !si->SpellName)
+        return {};
+    char const* loc = (*si->SpellName)[sWorld->GetDefaultDbcLocale()];
+    if (loc && loc[0] != '\0')
+        return loc;
+    char const* en = (*si->SpellName)[LOCALE_enUS];
+    return en ? std::string(en) : std::string{};
+}
+
+int64 GetDataInt(py::dict const& data, char const* key)
+{
+    if (!data.contains(key))
+        return 0;
+    try
+    {
+        return data[key].cast<int64>();
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+void EnrichWorldEventMetadata(Playerbot::AnimaHooks::WorldEventNotice const& ev, py::dict& data)
+{
+    int64 const group_id = GetDataInt(data, "group_id");
+    if (group_id > 0 && !data.contains("party_has_human"))
+    {
+        bool has_human = false;
+        {
+            std::shared_lock<std::shared_mutex> lk(g_meta_mtx);
+            auto it = g_group_has_human.find(uint64(group_id));
+            if (it != g_group_has_human.end())
+                has_human = it->second;
+        }
+        data["party_has_human"] = has_human ? 1 : 0;
+    }
+
+    if (ev.event_name == "world.object_seen")
+    {
+        uint32 const entry = uint32(GetDataInt(data, "object_entry"));
+        if (entry > 0)
+        {
+            if (GameObjectTemplate const* tmpl = sObjectMgr->GetGameObjectTemplate(entry))
+            {
+                data["object_name"] = LocalizedGameObjectNameStatic(entry);
+                bool const is_chest = (tmpl->type == GAMEOBJECT_TYPE_CHEST);
+                data["chest_loot_id"] = int64(is_chest ? tmpl->chest.chestLoot : 0);
+                data["chest_personal_loot"] = int64(is_chest ? tmpl->chest.chestPersonalLoot : 0);
+                data["quest_id"] = int64(is_chest ? tmpl->chest.questID : 0);
+            }
+        }
+    }
+    else if (ev.event_name == "world.danger_spotted")
+    {
+        uint32 const entry = uint32(GetDataInt(data, "enemy_entry"));
+        if (entry > 0)
+        {
+            if (CreatureTemplate const* ct = sObjectMgr->GetCreatureTemplate(entry))
+            {
+                data["enemy_name"] = LocalizedCreatureNameStatic(entry);
+                data["classification"] = int64(ct->Classification);
+            }
+        }
+    }
+    else if (ev.event_name == "buff.received")
+    {
+        uint32 const spell_id = uint32(GetDataInt(data, "spell_id"));
+        if (spell_id > 0)
+        {
+            if (SpellInfo const* si = sSpellMgr->GetSpellInfo(spell_id, DIFFICULTY_NONE))
+            {
+                data["spell_name"] = LocalizedSpellNameStatic(si);
+                data["is_passive"] = si->IsPassive() ? 1 : 0;
+            }
+        }
+        uint64 const caster_guid = uint64(GetDataInt(data, "caster_guid"));
+        if (caster_guid > 0)
+        {
+            std::shared_lock<std::shared_mutex> lk(g_meta_mtx);
+            auto it = g_player_meta.find(caster_guid);
+            if (it != g_player_meta.end())
+            {
+                data["caster_name"] = it->second.name;
+                data["caster_is_bot"] = it->second.is_bot ? 1 : 0;
+            }
+        }
+    }
+    else if (ev.event_name == "world.entity_encounter")
+    {
+        uint64 const target_guid = uint64(GetDataInt(data, "target_guid"));
+        if (target_guid > 0)
+        {
+            std::shared_lock<std::shared_mutex> lk(g_meta_mtx);
+            auto it = g_player_meta.find(target_guid);
+            if (it != g_player_meta.end())
+            {
+                data["target_name"] = it->second.name;
+                data["target_is_bot"] = it->second.is_bot ? 1 : 0;
+            }
+        }
+    }
+    else if (ev.event_name == "quest.available" || ev.event_name == "quest.turnin_available")
+    {
+        uint32 const quest_id = uint32(GetDataInt(data, "quest_id"));
+        if (quest_id > 0)
+            data["quest_title"] = LocalizedQuestTitleStatic(quest_id);
+        uint32 const giver_entry = uint32(GetDataInt(data, "giver_entry"));
+        if (giver_entry > 0)
+            data["giver_name"] = LocalizedCreatureNameStatic(giver_entry);
+    }
+}
 #endif
 
 struct JumpPolicyEntry
@@ -1095,6 +1266,7 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                             data[py::str(k)] = val;
                         for (auto const& [k, val] : ev.data_int)
                             data[py::str(k)] = val;
+                        EnrichWorldEventMetadata(ev, data);
 
                         py::dict payload;
                         payload["bot"] = std::move(bot);
@@ -2183,6 +2355,42 @@ void OnSessionLifecycle(uint64 bot_guid, uint32 account_id, bool is_pool_account
         bot_guid,
         account_id,
         is_pool_account ? "pool" : (account_id > 0 ? "human" : "unknown"));
+}
+
+void UpdatePlayerMeta(uint64 guid, std::string const& name, bool is_bot)
+{
+    if (guid == 0 || name.empty())
+        return;
+    std::unique_lock<std::shared_mutex> lk(g_meta_mtx);
+    if (g_player_meta.size() > 16384)
+        g_player_meta.clear();
+    g_player_meta[guid] = CachedPlayerMeta{ name, is_bot };
+}
+
+void RemovePlayerMeta(uint64 guid)
+{
+    if (guid == 0)
+        return;
+    std::unique_lock<std::shared_mutex> lk(g_meta_mtx);
+    g_player_meta.erase(guid);
+}
+
+void UpdateGroupHumanFlag(uint64 group_id, bool has_human)
+{
+    if (group_id == 0)
+        return;
+    std::unique_lock<std::shared_mutex> lk(g_meta_mtx);
+    if (g_group_has_human.size() > 4096)
+        g_group_has_human.clear();
+    g_group_has_human[group_id] = has_human;
+}
+
+void RemoveGroupHumanFlag(uint64 group_id)
+{
+    if (group_id == 0)
+        return;
+    std::unique_lock<std::shared_mutex> lk(g_meta_mtx);
+    g_group_has_human.erase(group_id);
 }
 #endif
 

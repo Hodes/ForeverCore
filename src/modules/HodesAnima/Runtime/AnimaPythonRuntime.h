@@ -108,6 +108,10 @@ Playerbot::AnimaHooks::TickVerdict DecideTick(Playerbot::AnimaHooks::TickQuery c
 void EmitWorldEvent(Playerbot::AnimaHooks::WorldEventNotice const& ev);
 void DrainPendingEffects(std::vector<PendingWorldEffect>& out_effects);
 void OnSessionLifecycle(uint64 bot_guid, uint32 account_id, bool is_pool_account, char const* bot_name, bool opened);
+void UpdatePlayerMeta(uint64 guid, std::string const& name, bool is_bot);
+void RemovePlayerMeta(uint64 guid);
+void UpdateGroupHumanFlag(uint64 group_id, bool has_human);
+void RemoveGroupHumanFlag(uint64 group_id);
 #endif
 
 } // namespace HodesAnima::Runtime

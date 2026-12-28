@@ -43,6 +43,7 @@ void FillBotExtras(Bridge::Event& e, Player* p, uint32& quest_id);
 
 // ---- AudienceGate ----
 bool HasRealPlayerWithin(Player const* bot, float range);
+Player* FindNearestRealPlayer(Player const* bot, float range);
 bool HasRealChannelListener(uint32 team, uint8 channel_id, uint32 zone_id);
 
 // ---- Helpers de ações Hodes Anima ----

@@ -17,6 +17,7 @@ std::atomic<HasActiveHookFn> g_hasActiveHook{ nullptr };
 std::atomic<RequiredCapabilitiesFn> g_requiredCapsHook{ nullptr };
 std::atomic<TickDecisionFn> g_tickDecisionHook{ nullptr };
 std::atomic<WorldEventFn> g_worldEventHook{ nullptr };
+std::atomic<TradeSnapshotFn> g_tradeSnapshotHook{ nullptr };
 std::atomic<QueueMomentBridgeFn> g_queueMomentBridgeHook{ nullptr };
 std::atomic<IsBotPlayerFn> g_isBotPlayerHook{ nullptr };
 }
@@ -198,6 +199,17 @@ void NotifyWorldEvent(WorldEventNotice const& ev)
 {
     if (WorldEventFn fn = g_worldEventHook.load(std::memory_order_acquire))
         fn(ev);
+}
+
+void RegisterTradeSnapshotHook(TradeSnapshotFn fn)
+{
+    g_tradeSnapshotHook.store(fn, std::memory_order_release);
+}
+
+void NotifyTradeSnapshot(TradeOfferSnapshot const& snap)
+{
+    if (TradeSnapshotFn fn = g_tradeSnapshotHook.load(std::memory_order_acquire))
+        fn(snap);
 }
 
 void RegisterQueueMomentBridgeHook(QueueMomentBridgeFn fn)

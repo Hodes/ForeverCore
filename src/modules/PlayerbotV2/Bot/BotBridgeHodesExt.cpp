@@ -306,6 +306,33 @@ bool HasRealPlayerWithin(Player const* bot, float range)
     return false;
 }
 
+Player* FindNearestRealPlayer(Player const* bot, float range)
+{
+    if (!bot || !bot->IsInWorld() || !bot->GetMap())
+        return nullptr;
+    Player* best = nullptr;
+    float best_dist = range + 1.0f;
+    Map::PlayerList const& players = bot->GetMap()->GetPlayers();
+    for (auto const& itr : players)
+    {
+        Player* p = itr.GetSource();
+        if (!p || p == bot || !p->IsInWorld())
+            continue;
+        WorldSession const* sess = p->GetSession();
+        if (!sess || sess->IsBot())
+            continue;
+        if (!bot->IsWithinDistInMap(p, range))
+            continue;
+        float const d = bot->GetDistance(p);
+        if (d < best_dist)
+        {
+            best_dist = d;
+            best = p;
+        }
+    }
+    return best;
+}
+
 bool HasRealChannelListener(uint32 team, uint8 channel_id, uint32 zone_id)
 {
     for (auto const& [account, session] : sWorld->GetAllSessions())
