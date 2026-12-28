@@ -23547,6 +23547,8 @@ bool AnimaIdleTickAndPerception(BotAI& ai, BotSnapshotView const& s, GroupSnapsh
     q.is_mounted = s.is_mounted();
     q.in_instance = s.is_in_instance();
     q.in_group = s.in_group() || g.exists();
+    q.agenda_available = !s.raw().movement.is_in_taxi && !ai.manual_travel().set && !ai.is_manual_mode(now) && !s.is_moving() && !q.in_group && !q.in_instance;
+    q.map_id = s.map_id();
     s.position(q.pos_x, q.pos_y, q.pos_z);
     FillAnimaWorldQuery(s, caps, q);
 

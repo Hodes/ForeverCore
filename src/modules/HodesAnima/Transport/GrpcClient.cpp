@@ -124,7 +124,7 @@ using FnSetBotPlanCb = void (*)(HodesGrpcBotPlanFn);
 using FnSetPlanCancelCb = void (*)(HodesGrpcPlanCancelFn);
 using FnSendSoulMutation = int32_t (*)(uint64_t, char const*, char const*, int32_t, char const*, float, char const*, char const*, char const*);
 using FnSendLlmRequest = int32_t (*)(char const*, uint64_t, char const*, char const*, char const*, char const*, char const*, char const*, char const*);
-using FnSendPlanStatus = int32_t (*)(char const*, uint64_t, char const*, char const*, char const*, char const*, uint32_t, char const*, char const*, char const*, int32_t);
+using FnSendPlanStatus = int32_t (*)(char const*, uint64_t, char const*, char const*, char const*, char const*, uint32_t, char const*, char const*, char const*, int32_t, char const*);
 
 struct PluginApi
 {
@@ -305,6 +305,7 @@ void BotPlanBridgeCallback(HodesBotPlanC const* p)
     d.report_on_timeout = (p->report_on_timeout != 0);
     d.reaction_jitter_ms = p->reaction_jitter_ms;
     d.plan_json = p->plan_json ? p->plan_json : "{}";
+    d.session_id = p->session_id ? p->session_id : "";
     Runtime::SubmitPlan(d);
 }
 
@@ -350,7 +351,7 @@ bool EnsurePluginLoaded()
     g_api.set_plan_cancel_cb = reinterpret_cast<FnSetPlanCancelCb>(sym("hodes_grpc_set_plan_cancel_callback"));
     g_api.send_soul_mutation = reinterpret_cast<FnSendSoulMutation>(sym("hodes_grpc_send_soul_mutation"));
     g_api.send_llm_request = reinterpret_cast<FnSendLlmRequest>(sym("hodes_grpc_send_llm_decision_request"));
-    g_api.send_plan_status = reinterpret_cast<FnSendPlanStatus>(sym("hodes_grpc_send_plan_status_report"));
+    g_api.send_plan_status = reinterpret_cast<FnSendPlanStatus>(sym("hodes_grpc_send_plan_status_report_session"));
 
     if (!g_api.start || !g_api.shutdown || !g_api.is_connected ||
         !g_api.get_stats || !g_api.notify_session || !g_api.probe_snapshot || !g_api.send_bridge_event)
@@ -595,10 +596,19 @@ bool SendPlanStatusReport(std::string const& plan_id, uint64 bot_guid, std::stri
 #ifdef HODES_ANIMA_WITH_GRPC
     if (!g_api.loaded || !g_api.send_plan_status)
         return false;
+    std::string sessionId;
+    for (auto const& session : State::SoulCache::ListActiveSessions())
+        if (session.character_guid == bot_guid)
+        {
+            sessionId = session.session_id;
+            break;
+        }
+    if (sessionId.empty())
+        return false;
     bool const ok = g_api.send_plan_status(
         plan_id.c_str(), bot_guid, bot_name.c_str(), caller_name.c_str(),
         channel.c_str(), status.c_str(), step_index, step_op.c_str(),
-        reason.c_str(), summary.c_str(), report_to_player ? 1 : 0) != 0;
+        reason.c_str(), summary.c_str(), report_to_player ? 1 : 0, sessionId.c_str()) != 0;
     if (ok)
         g_plan_reports_sent.fetch_add(1, std::memory_order_relaxed);
     return ok;

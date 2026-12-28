@@ -118,6 +118,7 @@ typedef struct HodesBotPlanC
     int32_t report_on_timeout;
     uint32_t reaction_jitter_ms;
     char const* plan_json;
+    char const* session_id;
 } HodesBotPlanC;
 
 typedef void (*HodesGrpcBotPlanFn)(HodesBotPlanC const* plan);

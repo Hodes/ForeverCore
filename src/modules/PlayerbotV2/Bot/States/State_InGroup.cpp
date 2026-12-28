@@ -146,6 +146,7 @@ void DispatchInGroup(BotAI& ai,
         q.is_moving = snapshot.is_moving();
         q.in_instance = snapshot.is_in_instance();
         q.in_group = true;
+        q.map_id = snapshot.map_id();
         snapshot.position(q.pos_x, q.pos_y, q.pos_z);
         auto const verdict = AnimaHooks::QueryTickDecision(q);
         for (auto const& eff : verdict.effects)

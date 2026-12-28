@@ -1106,6 +1106,8 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                         bot["in_group"] = q.in_group;
                         bot["party_mode"] = q.party_mode;
                         bot["attackers_count"] = q.attackers_count;
+                        bot["map_id"] = q.map_id;
+                        bot["agenda_available"] = q.agenda_available;
 
                         py::dict metrics;
                         metrics["melee_attackers"] = q.metrics.melee_attackers;
@@ -1311,6 +1313,15 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                     try
                     {
                         auto const& pd = item.plan_data;
+                        bool sessionMatches = false;
+                        for (auto const& session : HodesAnima::State::SoulCache::ListActiveSessions())
+                            if (session.character_guid == pd.character_guid && session.session_id == pd.session_id)
+                            {
+                                sessionMatches = true;
+                                break;
+                            }
+                        if (!sessionMatches)
+                            continue;
                         py::module_ json_mod = py::module_::import("json");
                         py::object parsed = json_mod.attr("loads")(pd.plan_json.empty() ? "{\"steps\":[]}" : pd.plan_json);
                         py::dict env;
@@ -2344,6 +2355,13 @@ void OnSessionLifecycle(uint64 bot_guid, uint32 account_id, bool is_pool_account
     else
     {
         g_sessions_closed.fetch_add(1, std::memory_order_relaxed);
+        CancelPlan(bot_guid, "", true, "session_closed");
+        {
+            std::lock_guard<std::mutex> lk(g_effects_mtx);
+            g_pending_effects.erase(std::remove_if(g_pending_effects.begin(), g_pending_effects.end(),
+                [bot_guid](PendingWorldEffect const& effect) { return effect.bot_guid == bot_guid; }),
+                g_pending_effects.end());
+        }
         std::lock_guard<std::mutex> lk(g_policy_mtx);
         g_jump_policies.erase(bot_guid);
         g_jump_inflight.erase(bot_guid);

@@ -77,6 +77,7 @@ struct BotPlanData
     bool report_on_timeout = true;
     uint32 reaction_jitter_ms = 0;
     std::string plan_json;
+    std::string session_id;
 };
 
 void SubmitPlan(BotPlanData const& plan);

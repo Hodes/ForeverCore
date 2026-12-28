@@ -342,6 +342,7 @@ void RunWorker()
                             c_plan.report_on_timeout = bp.report_on_timeout() ? 1 : 0;
                             c_plan.reaction_jitter_ms = bp.reaction_jitter_ms();
                             c_plan.plan_json = bp.plan_json().c_str();
+                            c_plan.session_id = env.header().identity().session_id().c_str();
                             g_bot_plan_fn(&c_plan);
                         }
                         else if (env.has_plan_cancel() && g_plan_cancel_fn)
@@ -723,12 +724,12 @@ HODES_API void hodes_grpc_set_plan_cancel_callback(HodesGrpcPlanCancelFn fn)
     g_plan_cancel_fn = fn;
 }
 
-HODES_API int32_t hodes_grpc_send_plan_status_report(char const* plan_id, uint64_t guid,
+HODES_API int32_t hodes_grpc_send_plan_status_report_session(char const* plan_id, uint64_t guid,
                                                      char const* bot_name, char const* caller_name,
                                                      char const* channel, char const* status,
                                                      uint32_t step_index, char const* step_op,
                                                      char const* reason, char const* summary,
-                                                     int32_t report_to_player)
+                                                     int32_t report_to_player, char const* session_id)
 {
     try
     {
@@ -754,6 +755,7 @@ HODES_API int32_t hodes_grpc_send_plan_status_report(char const* plan_id, uint64
         hdr->mutable_identity()->set_server_adapter(cfg.server_adapter);
         hdr->mutable_identity()->set_realm_id(cfg.realm_id);
         hdr->mutable_identity()->set_character_guid(guid);
+        hdr->mutable_identity()->set_session_id(session_id ? session_id : "");
 
         auto* rep = env.mutable_plan_status_report();
         rep->set_plan_id(plan_id ? plan_id : "");
