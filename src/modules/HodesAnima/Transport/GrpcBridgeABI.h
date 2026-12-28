@@ -8,6 +8,7 @@ extern "C" {
 
 #define HODES_GRPC_MAX_RELATIONS 16
 #define HODES_GRPC_MAX_GOALS 4
+#define HODES_GRPC_MAX_MEMORIES 6
 
 typedef struct HodesGrpcConfigC
 {
@@ -56,6 +57,14 @@ typedef struct HodesSoulGoalC
     char status[24];
 } HodesSoulGoalC;
 
+typedef struct HodesSoulMemoryC
+{
+    char summary[240];
+    char player_name[64];
+    float importance;
+    char tier[24];
+} HodesSoulMemoryC;
+
 typedef struct HodesSoulSnapshotC
 {
     char server_adapter[32];
@@ -78,6 +87,8 @@ typedef struct HodesSoulSnapshotC
     HodesSoulRelationshipC relationships[HODES_GRPC_MAX_RELATIONS];
     uint32_t goals_count;
     HodesSoulGoalC goals[HODES_GRPC_MAX_GOALS];
+    uint32_t recent_memories_count;
+    HodesSoulMemoryC recent_memories[HODES_GRPC_MAX_MEMORIES];
 } HodesSoulSnapshotC;
 
 /* level: 0=info, 1=warn, 2=error */
@@ -85,6 +96,10 @@ typedef void (*HodesGrpcLogFn)(int32_t level, char const* msg);
 typedef void (*HodesGrpcSnapshotFn)(HodesSoulSnapshotC const* snap);
 typedef void (*HodesGrpcConnectedFn)();
 typedef void (*HodesGrpcReplyFn)(uint64_t reply_to, char const* payload_json);
+typedef void (*HodesGrpcDomainEventFn)(uint64_t character_guid, char const* event_name, char const* payload_json);
+typedef void (*HodesGrpcLlmReplyFn)(char const* request_id, uint64_t character_guid, char const* reply_event,
+                                    char const* choice, char const* reasoning, char const* say,
+                                    int32_t ok, char const* error, char const* context_json);
 
 #ifdef __cplusplus
 }

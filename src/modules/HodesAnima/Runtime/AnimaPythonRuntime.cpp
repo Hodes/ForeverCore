@@ -61,6 +61,17 @@ py::object BuildSoulDict(uint64 bot_guid)
         goals.append(std::move(d));
     }
 
+    py::list mems;
+    for (auto const& m : snap->recent_memories)
+    {
+        py::dict d;
+        d["summary"] = m.summary;
+        d["player_name"] = m.player_name;
+        d["importance"] = m.importance;
+        d["tier"] = m.tier;
+        mems.append(std::move(d));
+    }
+
     py::dict soul;
     soul["soul_id"] = snap->soul_id;
     soul["archetype"] = snap->archetype;
@@ -72,6 +83,7 @@ py::object BuildSoulDict(uint64 bot_guid)
     soul["revision"] = snap->revision;
     soul["relationships"] = std::move(rels);
     soul["goals"] = std::move(goals);
+    soul["recent_memories"] = std::move(mems);
     return soul;
 }
 } // namespace
@@ -446,7 +458,77 @@ Playerbot::AnimaHooks::ActionEffectData DictToEffect(py::dict const& d)
     {
         if (p.contains("duration_ms")) eff.uint2 = p["duration_ms"].cast<uint32>();
     }
+    else if (eff.kind == "adjust_friendship")
+    {
+        if (p.contains("player_name")) eff.str1 = p["player_name"].cast<std::string>();
+        if (p.contains("delta"))       eff.int1 = p["delta"].cast<int32>();
+        if (p.contains("note"))        eff.str2 = p["note"].cast<std::string>();
+    }
+    else if (eff.kind == "record_memory")
+    {
+        if (p.contains("summary"))     eff.str1 = p["summary"].cast<std::string>();
+        if (p.contains("player_name")) eff.str2 = p["player_name"].cast<std::string>();
+        if (p.contains("importance"))  eff.num1 = p["importance"].cast<float>();
+        if (p.contains("tier"))        eff.str3 = p["tier"].cast<std::string>();
+    }
+    else if (eff.kind == "record_activity")
+    {
+        if (p.contains("kind"))        eff.str1 = p["kind"].cast<std::string>();
+        if (p.contains("summary"))     eff.str2 = p["summary"].cast<std::string>();
+        if (p.contains("scope"))       eff.str3 = p["scope"].cast<std::string>();
+        if (p.contains("player_name")) eff.str4 = p["player_name"].cast<std::string>();
+    }
+    else if (eff.kind == "ask_llm")
+    {
+        if (p.contains("question"))     eff.str1 = p["question"].cast<std::string>();
+        if (p.contains("reply_event"))  eff.str2 = p["reply_event"].cast<std::string>();
+        if (p.contains("memory_scope")) eff.str3 = p["memory_scope"].cast<std::string>();
+        if (p.contains("player_name"))  eff.str4 = p["player_name"].cast<std::string>();
+        if (p.contains("choices"))
+        {
+            std::string csv;
+            for (auto c : p["choices"])
+            {
+                if (!csv.empty()) csv.push_back(',');
+                csv += py::cast<std::string>(c);
+            }
+            eff.json_payload = std::move(csv);
+        }
+    }
     return eff;
+}
+
+bool TryDispatchAsyncSoulOrLlmEffect(uint64 bot_guid, std::string const& bot_name,
+                                     Playerbot::AnimaHooks::ActionEffectData const& eff)
+{
+    static std::atomic<uint64> s_llm_seq{ 0 };
+    if (eff.kind == "adjust_friendship")
+    {
+        HodesAnima::Transport::SendSoulMutation(
+            bot_guid, "adjust_friendship", eff.str1, eff.int1, eff.str2, 0.0f, "", "", "");
+        return true;
+    }
+    if (eff.kind == "record_memory")
+    {
+        HodesAnima::Transport::SendSoulMutation(
+            bot_guid, "record_memory", eff.str2, 0, eff.str1, eff.num1, eff.str3, "", "");
+        return true;
+    }
+    if (eff.kind == "record_activity")
+    {
+        HodesAnima::Transport::SendSoulMutation(
+            bot_guid, "record_activity", eff.str4, 0, eff.str2, 0.0f, eff.str1, "", eff.str3);
+        return true;
+    }
+    if (eff.kind == "ask_llm")
+    {
+        std::string const req_id = "llm-" + std::to_string(bot_guid) + "-" +
+            std::to_string(s_llm_seq.fetch_add(1, std::memory_order_relaxed) + 1);
+        HodesAnima::Transport::SendLlmDecisionRequest(
+            req_id, bot_guid, bot_name, eff.str1, eff.str2, eff.str3, eff.str4, eff.json_payload, "{}");
+        return true;
+    }
+    return false;
 }
 
 std::vector<Playerbot::AnimaHooks::ActionEffectData> ParseEffectsList(py::dict const& res)
@@ -844,7 +926,15 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                         RecordLatencyUs(dt_us);
                         SyncStatsFromHost(host);
 
-                        StoreTickProposal(item.cache_key, DictToTickVerdict(res),
+                        auto verdict = DictToTickVerdict(res);
+                        std::vector<Playerbot::AnimaHooks::ActionEffectData> local_effects;
+                        for (auto& eff : verdict.effects)
+                        {
+                            if (!TryDispatchAsyncSoulOrLlmEffect(q.bot_guid, q.bot_name, eff))
+                                local_effects.push_back(std::move(eff));
+                        }
+                        verdict.effects = std::move(local_effects);
+                        StoreTickProposal(item.cache_key, std::move(verdict),
                                           g_generation.load(std::memory_order_relaxed), item.ttl_ms);
                     }
                     catch (std::exception const& e)
@@ -893,7 +983,10 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                         SyncStatsFromHost(host);
 
                         for (auto& eff : ParseEffectsList(res))
-                            QueuePendingEffect(ev.bot_guid, std::move(eff));
+                        {
+                            if (!TryDispatchAsyncSoulOrLlmEffect(ev.bot_guid, ev.bot_name, eff))
+                                QueuePendingEffect(ev.bot_guid, std::move(eff));
+                        }
                     }
                     catch (std::exception const& e)
                     {

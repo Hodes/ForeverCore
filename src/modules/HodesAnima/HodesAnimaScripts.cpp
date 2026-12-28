@@ -683,7 +683,7 @@ public:
 
         auto const gst = HodesAnima::Transport::GetStats();
         handler->SendSysMessage(Trinity::StringFormat(
-            "[HodesAnima][gRPC] built={} enabled={} connected={} mode={} srv_obs={} target={} proto=v{}.{} service={} sent/recv/ack/hb={}/{}/{}/{} ev(routed/shadow)={}/{} replies={} reconnects={} dropped={} errors={}",
+            "[HodesAnima][gRPC] built={} enabled={} connected={} mode={} srv_obs={} target={} proto=v{}.{} service={} sent/recv/ack/hb={}/{}/{}/{} ev(routed/shadow)={}/{} replies={} mut/dom/llm/lrep={}/{}/{}/{} reconnects={} dropped={} errors={}",
             gst.compiled_with_grpc ? 1 : 0,
             gst.enabled ? 1 : 0,
             gst.connected ? 1 : 0,
@@ -700,6 +700,10 @@ public:
             gst.bridge_events_routed,
             gst.bridge_events_shadow,
             gst.bridge_replies_received,
+            gst.soul_mutations_sent,
+            gst.domain_events_received,
+            gst.llm_requests_sent,
+            gst.llm_replies_received,
             gst.reconnects,
             gst.dropped_overflow,
             gst.errors));

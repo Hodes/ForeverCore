@@ -21,7 +21,7 @@
 namespace {
 
 constexpr uint32_t kProtocolMajor = 1u;
-constexpr uint32_t kProtocolMinor = 1u;
+constexpr uint32_t kProtocolMinor = 2u;
 
 struct PluginConfig
 {
@@ -42,6 +42,8 @@ HodesGrpcLogFn g_log_fn = nullptr;
 HodesGrpcSnapshotFn g_snap_fn = nullptr;
 HodesGrpcConnectedFn g_connected_fn = nullptr;
 HodesGrpcReplyFn g_reply_fn = nullptr;
+HodesGrpcDomainEventFn g_domain_event_fn = nullptr;
+HodesGrpcLlmReplyFn g_llm_reply_fn = nullptr;
 
 std::atomic<bool> g_connected{ false };
 std::atomic<bool> g_server_observe_only{ true };
@@ -293,10 +295,32 @@ void RunWorker()
                                 CopyStr(c_snap.goals[i].target_place, sizeof(c_snap.goals[i].target_place), g.target_place());
                                 CopyStr(c_snap.goals[i].status, sizeof(c_snap.goals[i].status), g.status());
                             }
+                            uint32_t const nmem = std::min<uint32_t>(uint32_t(ss.recent_memories_size()), HODES_GRPC_MAX_MEMORIES);
+                            c_snap.recent_memories_count = nmem;
+                            for (uint32_t i = 0; i < nmem; ++i)
+                            {
+                                auto const& m = ss.recent_memories(int(i));
+                                CopyStr(c_snap.recent_memories[i].summary, sizeof(c_snap.recent_memories[i].summary), m.summary());
+                                CopyStr(c_snap.recent_memories[i].player_name, sizeof(c_snap.recent_memories[i].player_name), m.player_name());
+                                c_snap.recent_memories[i].importance = m.importance();
+                                CopyStr(c_snap.recent_memories[i].tier, sizeof(c_snap.recent_memories[i].tier), m.tier());
+                            }
                             g_snap_fn(&c_snap);
                         }
                         else if (env.has_bridge_reply() && g_reply_fn)
                             g_reply_fn(env.bridge_reply().reply_to(), env.bridge_reply().payload_json().c_str());
+                        else if (env.has_domain_event() && g_domain_event_fn)
+                        {
+                            auto const& de = env.domain_event();
+                            g_domain_event_fn(de.character_guid(), de.event_name().c_str(), de.payload_json().c_str());
+                        }
+                        else if (env.has_llm_decision_reply() && g_llm_reply_fn)
+                        {
+                            auto const& lr = env.llm_decision_reply();
+                            g_llm_reply_fn(lr.request_id().c_str(), lr.character_guid(), lr.reply_event().c_str(),
+                                           lr.choice().c_str(), lr.reasoning().c_str(), lr.say().c_str(),
+                                           lr.ok() ? 1 : 0, lr.error().c_str(), lr.context_json().c_str());
+                        }
                         else if (env.has_error())
                         {
                             g_errors.fetch_add(1, std::memory_order_relaxed);
@@ -630,6 +654,145 @@ HODES_API int32_t hodes_grpc_send_bridge_event(uint64_t event_id, char const* ev
         be->set_category(category ? category : "");
         be->set_payload_json(payload_json ? payload_json : "{}");
         be->set_shadow(shadow != 0);
+
+        {
+            std::lock_guard<std::mutex> lk(g_queue_mtx);
+            if (g_outbox.size() >= cfg.max_queue)
+            {
+                g_dropped.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+            g_outbox.push_back(std::move(env));
+        }
+        g_queue_cv.notify_one();
+        return 1;
+    }
+    catch (...)
+    {
+        g_errors.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+}
+
+HODES_API void hodes_grpc_set_domain_event_callback(HodesGrpcDomainEventFn fn)
+{
+    g_domain_event_fn = fn;
+}
+
+HODES_API void hodes_grpc_set_llm_reply_callback(HodesGrpcLlmReplyFn fn)
+{
+    g_llm_reply_fn = fn;
+}
+
+HODES_API int32_t hodes_grpc_send_soul_mutation(uint64_t guid, char const* mutation_type,
+                                                char const* player_name, int32_t delta,
+                                                char const* summary, float importance,
+                                                char const* tier, char const* zone,
+                                                char const* channel)
+{
+    try
+    {
+        if (!g_started.load(std::memory_order_acquire) || g_stop.load(std::memory_order_acquire) ||
+            !g_connected.load(std::memory_order_acquire))
+            return 0;
+
+        PluginConfig cfg;
+        {
+            std::lock_guard<std::mutex> lk(g_cfg_mtx);
+            cfg.server_adapter = g_cfg.server_adapter;
+            cfg.realm_id = g_cfg.realm_id;
+            cfg.max_queue = g_cfg.max_queue;
+        }
+
+        hodes::anima::v1::WorldEnvelope env;
+        auto* hdr = env.mutable_header();
+        hdr->set_protocol_major(kProtocolMajor);
+        hdr->set_protocol_minor(kProtocolMinor);
+        hdr->set_instance_id(MakeInstanceId());
+        hdr->set_message_id(NextMessageId());
+        hdr->set_sent_at_unix_ms(NowUnixMs());
+        hdr->mutable_identity()->set_server_adapter(cfg.server_adapter);
+        hdr->mutable_identity()->set_realm_id(cfg.realm_id);
+        hdr->mutable_identity()->set_character_guid(guid);
+
+        auto* sm = env.mutable_soul_mutation();
+        sm->set_mutation_type(mutation_type ? mutation_type : "");
+        sm->set_character_guid(guid);
+        sm->set_player_name(player_name ? player_name : "");
+        sm->set_delta(delta);
+        sm->set_summary(summary ? summary : "");
+        sm->set_importance(importance);
+        sm->set_tier(tier ? tier : "");
+        sm->set_zone(zone ? zone : "");
+        sm->set_channel(channel ? channel : "");
+
+        {
+            std::lock_guard<std::mutex> lk(g_queue_mtx);
+            if (g_outbox.size() >= cfg.max_queue)
+            {
+                g_dropped.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+            g_outbox.push_back(std::move(env));
+        }
+        g_queue_cv.notify_one();
+        return 1;
+    }
+    catch (...)
+    {
+        g_errors.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+}
+
+HODES_API int32_t hodes_grpc_send_llm_decision_request(char const* request_id, uint64_t guid,
+                                                       char const* bot_name, char const* question,
+                                                       char const* reply_event, char const* memory_scope,
+                                                       char const* player_name, char const* choices_csv,
+                                                       char const* context_json)
+{
+    try
+    {
+        if (!g_started.load(std::memory_order_acquire) || g_stop.load(std::memory_order_acquire) ||
+            !g_connected.load(std::memory_order_acquire))
+            return 0;
+
+        PluginConfig cfg;
+        {
+            std::lock_guard<std::mutex> lk(g_cfg_mtx);
+            cfg.server_adapter = g_cfg.server_adapter;
+            cfg.realm_id = g_cfg.realm_id;
+            cfg.max_queue = g_cfg.max_queue;
+        }
+
+        hodes::anima::v1::WorldEnvelope env;
+        auto* hdr = env.mutable_header();
+        hdr->set_protocol_major(kProtocolMajor);
+        hdr->set_protocol_minor(kProtocolMinor);
+        hdr->set_instance_id(MakeInstanceId());
+        hdr->set_message_id(NextMessageId());
+        hdr->set_sent_at_unix_ms(NowUnixMs());
+        hdr->mutable_identity()->set_server_adapter(cfg.server_adapter);
+        hdr->mutable_identity()->set_realm_id(cfg.realm_id);
+        hdr->mutable_identity()->set_character_guid(guid);
+
+        auto* req = env.mutable_llm_decision_request();
+        req->set_request_id(request_id ? request_id : "");
+        req->set_character_guid(guid);
+        req->set_bot_name(bot_name ? bot_name : "");
+        req->set_question(question ? question : "");
+        req->set_reply_event(reply_event ? reply_event : "");
+        req->set_memory_scope(memory_scope ? memory_scope : "both");
+        req->set_player_name(player_name ? player_name : "");
+        req->set_context_json(context_json ? context_json : "{}");
+        if (choices_csv && choices_csv[0] != '\0')
+        {
+            std::istringstream iss(choices_csv);
+            std::string tok;
+            while (std::getline(iss, tok, ','))
+                if (!tok.empty())
+                    req->add_choices(tok);
+        }
 
         {
             std::lock_guard<std::mutex> lk(g_queue_mtx);

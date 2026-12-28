@@ -25,6 +25,14 @@ struct SoulGoalData
     std::string status = "queued";
 };
 
+struct SoulMemoryData
+{
+    std::string summary;
+    std::string player_name;
+    float importance = 0.5f;
+    std::string tier = "episodic";
+};
+
 struct SoulSnapshotData
 {
     std::string server_adapter = "forevercore";
@@ -45,6 +53,7 @@ struct SoulSnapshotData
     std::string current_activity;
     std::vector<SoulRelationshipData> relationships;
     std::vector<SoulGoalData> goals;
+    std::vector<SoulMemoryData> recent_memories;
     std::chrono::steady_clock::time_point expires_at{};
 };
 

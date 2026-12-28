@@ -1,5 +1,6 @@
 #include "Transport/GrpcClient.h"
 #include "Transport/GrpcBridgeABI.h"
+#include "Runtime/AnimaPythonRuntime.h"
 #include "State/SoulCache.h"
 
 #include "Config.h"
@@ -51,6 +52,10 @@ std::deque<std::string> g_reply_inbox;
 std::atomic<uint64> g_bridge_events_routed{ 0 };
 std::atomic<uint64> g_bridge_events_shadow{ 0 };
 std::atomic<uint64> g_bridge_replies_received{ 0 };
+std::atomic<uint64> g_soul_mutations_sent{ 0 };
+std::atomic<uint64> g_domain_events_received{ 0 };
+std::atomic<uint64> g_llm_requests_sent{ 0 };
+std::atomic<uint64> g_llm_replies_received{ 0 };
 
 std::string ToLowerAscii(std::string s)
 {
@@ -110,6 +115,10 @@ using FnGetStats = void (*)(HodesGrpcStatsC*);
 using FnNotifySession = void (*)(uint64_t, uint32_t, int32_t, char const*, char const*, int32_t);
 using FnProbeSnapshot = int32_t (*)(HodesGrpcConfigC const*, uint64_t, char const*, char*, uint32_t);
 using FnSendBridgeEvent = int32_t (*)(uint64_t, char const*, char const*, char const*, int32_t);
+using FnSetDomainEventCb = void (*)(HodesGrpcDomainEventFn);
+using FnSetLlmReplyCb = void (*)(HodesGrpcLlmReplyFn);
+using FnSendSoulMutation = int32_t (*)(uint64_t, char const*, char const*, int32_t, char const*, float, char const*, char const*, char const*);
+using FnSendLlmRequest = int32_t (*)(char const*, uint64_t, char const*, char const*, char const*, char const*, char const*, char const*, char const*);
 
 struct PluginApi
 {
@@ -121,6 +130,10 @@ struct PluginApi
     FnNotifySession notify_session = nullptr;
     FnProbeSnapshot probe_snapshot = nullptr;
     FnSendBridgeEvent send_bridge_event = nullptr;
+    FnSetDomainEventCb set_domain_event_cb = nullptr;
+    FnSetLlmReplyCb set_llm_reply_cb = nullptr;
+    FnSendSoulMutation send_soul_mutation = nullptr;
+    FnSendLlmRequest send_llm_request = nullptr;
     bool loaded = false;
     bool load_attempted = false;
     std::string load_error;
@@ -182,6 +195,16 @@ void SnapshotBridgeCallback(HodesSoulSnapshotC const* c)
         g.status = c->goals[i].status;
         snap.goals.push_back(std::move(g));
     }
+    snap.recent_memories.reserve(c->recent_memories_count);
+    for (uint32_t i = 0; i < c->recent_memories_count && i < HODES_GRPC_MAX_MEMORIES; ++i)
+    {
+        State::SoulMemoryData m;
+        m.summary = c->recent_memories[i].summary;
+        m.player_name = c->recent_memories[i].player_name;
+        m.importance = c->recent_memories[i].importance;
+        m.tier = c->recent_memories[i].tier;
+        snap.recent_memories.push_back(std::move(m));
+    }
     State::SoulCache::Upsert(snap);
 }
 
@@ -206,6 +229,50 @@ void ReplyBridgeCallback(uint64_t /*reply_to*/, char const* payload_json)
         g_reply_inbox.emplace_back(payload_json);
     }
     g_bridge_replies_received.fetch_add(1, std::memory_order_relaxed);
+}
+
+void DomainEventBridgeCallback(uint64_t character_guid, char const* event_name, char const* payload_json)
+{
+    g_domain_events_received.fetch_add(1, std::memory_order_relaxed);
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+    if (!event_name || event_name[0] == '\0' || !Runtime::HasActiveHook(event_name))
+        return;
+    Playerbot::AnimaHooks::WorldEventNotice ev;
+    ev.event_name = event_name;
+    ev.bot_guid = character_guid;
+    ev.is_bot = true;
+    ev.data_str.emplace_back("payload_json", payload_json ? payload_json : "{}");
+    Runtime::EmitWorldEvent(ev);
+#else
+    (void)character_guid; (void)event_name; (void)payload_json;
+#endif
+}
+
+void LlmReplyBridgeCallback(char const* request_id, uint64_t character_guid, char const* reply_event,
+                            char const* choice, char const* reasoning, char const* say,
+                            int32_t ok, char const* error, char const* context_json)
+{
+    g_llm_replies_received.fetch_add(1, std::memory_order_relaxed);
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+    char const* ev_name = (reply_event && reply_event[0] != '\0') ? reply_event : "llm.decision_ready";
+    if (!Runtime::HasActiveHook(ev_name))
+        return;
+    Playerbot::AnimaHooks::WorldEventNotice ev;
+    ev.event_name = ev_name;
+    ev.bot_guid = character_guid;
+    ev.is_bot = true;
+    ev.data_str.emplace_back("request_id", request_id ? request_id : "");
+    ev.data_str.emplace_back("choice", choice ? choice : "");
+    ev.data_str.emplace_back("reasoning", reasoning ? reasoning : "");
+    ev.data_str.emplace_back("say", say ? say : "");
+    ev.data_str.emplace_back("error", error ? error : "");
+    ev.data_str.emplace_back("context_json", context_json ? context_json : "{}");
+    ev.data_int.emplace_back("ok", ok != 0 ? 1 : 0);
+    Runtime::EmitWorldEvent(ev);
+#else
+    (void)request_id; (void)character_guid; (void)reply_event; (void)choice;
+    (void)reasoning; (void)say; (void)ok; (void)error; (void)context_json;
+#endif
 }
 
 bool EnsurePluginLoaded()
@@ -237,6 +304,10 @@ bool EnsurePluginLoaded()
     g_api.notify_session = reinterpret_cast<FnNotifySession>(sym("hodes_grpc_notify_session"));
     g_api.probe_snapshot = reinterpret_cast<FnProbeSnapshot>(sym("hodes_grpc_probe_snapshot"));
     g_api.send_bridge_event = reinterpret_cast<FnSendBridgeEvent>(sym("hodes_grpc_send_bridge_event"));
+    g_api.set_domain_event_cb = reinterpret_cast<FnSetDomainEventCb>(sym("hodes_grpc_set_domain_event_callback"));
+    g_api.set_llm_reply_cb = reinterpret_cast<FnSetLlmReplyCb>(sym("hodes_grpc_set_llm_reply_callback"));
+    g_api.send_soul_mutation = reinterpret_cast<FnSendSoulMutation>(sym("hodes_grpc_send_soul_mutation"));
+    g_api.send_llm_request = reinterpret_cast<FnSendLlmRequest>(sym("hodes_grpc_send_llm_decision_request"));
 
     if (!g_api.start || !g_api.shutdown || !g_api.is_connected ||
         !g_api.get_stats || !g_api.notify_session || !g_api.probe_snapshot || !g_api.send_bridge_event)
@@ -307,6 +378,10 @@ void Start()
     }
     if (!EnsurePluginLoaded())
         return;
+    if (g_api.set_domain_event_cb)
+        g_api.set_domain_event_cb(&DomainEventBridgeCallback);
+    if (g_api.set_llm_reply_cb)
+        g_api.set_llm_reply_cb(&LlmReplyBridgeCallback);
     HodesGrpcConfigC const c_cfg = ToCConfig(cfg);
     g_api.start(&c_cfg, &LogBridgeCallback, &SnapshotBridgeCallback, &ConnectedBridgeCallback, &ReplyBridgeCallback);
 #endif
@@ -350,6 +425,10 @@ GrpcStats GetStats()
     st.bridge_events_routed = g_bridge_events_routed.load(std::memory_order_relaxed);
     st.bridge_events_shadow = g_bridge_events_shadow.load(std::memory_order_relaxed);
     st.bridge_replies_received = g_bridge_replies_received.load(std::memory_order_relaxed);
+    st.soul_mutations_sent = g_soul_mutations_sent.load(std::memory_order_relaxed);
+    st.domain_events_received = g_domain_events_received.load(std::memory_order_relaxed);
+    st.llm_requests_sent = g_llm_requests_sent.load(std::memory_order_relaxed);
+    st.llm_replies_received = g_llm_replies_received.load(std::memory_order_relaxed);
 #ifdef HODES_ANIMA_WITH_GRPC
     if (g_api.loaded && g_api.get_stats)
     {
@@ -414,6 +493,48 @@ uint32 GetRealmId()
 {
     std::lock_guard<std::mutex> lk(g_cfg_mtx);
     return g_cfg.realm_id;
+}
+
+bool SendSoulMutation(uint64 bot_guid, std::string const& mutation_type, std::string const& player_name,
+                      int32 delta, std::string const& summary, float importance,
+                      std::string const& tier, std::string const& zone, std::string const& channel)
+{
+#ifdef HODES_ANIMA_WITH_GRPC
+    if (!g_api.loaded || !g_api.send_soul_mutation)
+        return false;
+    bool const ok = g_api.send_soul_mutation(
+        bot_guid, mutation_type.c_str(), player_name.c_str(), delta,
+        summary.c_str(), importance, tier.c_str(), zone.c_str(), channel.c_str()) != 0;
+    if (ok)
+        g_soul_mutations_sent.fetch_add(1, std::memory_order_relaxed);
+    return ok;
+#else
+    (void)bot_guid; (void)mutation_type; (void)player_name; (void)delta;
+    (void)summary; (void)importance; (void)tier; (void)zone; (void)channel;
+    return false;
+#endif
+}
+
+bool SendLlmDecisionRequest(std::string const& request_id, uint64 bot_guid, std::string const& bot_name,
+                            std::string const& question, std::string const& reply_event,
+                            std::string const& memory_scope, std::string const& player_name,
+                            std::string const& choices_csv, std::string const& context_json)
+{
+#ifdef HODES_ANIMA_WITH_GRPC
+    if (!g_api.loaded || !g_api.send_llm_request)
+        return false;
+    bool const ok = g_api.send_llm_request(
+        request_id.c_str(), bot_guid, bot_name.c_str(), question.c_str(),
+        reply_event.c_str(), memory_scope.c_str(), player_name.c_str(),
+        choices_csv.c_str(), context_json.c_str()) != 0;
+    if (ok)
+        g_llm_requests_sent.fetch_add(1, std::memory_order_relaxed);
+    return ok;
+#else
+    (void)request_id; (void)bot_guid; (void)bot_name; (void)question;
+    (void)reply_event; (void)memory_scope; (void)player_name; (void)choices_csv; (void)context_json;
+    return false;
+#endif
 }
 
 bool RouteBridgeEvent(uint64 event_id, std::string const& event_type, std::string const& category,

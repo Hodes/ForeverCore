@@ -42,11 +42,14 @@ struct ActionEffectData
     std::string str1;
     std::string str2;
     std::string str3;
+    std::string str4;
+    std::string json_payload;
     float num1 = 0.0f;
     float num2 = 0.0f;
     float num3 = 0.0f;
     uint64 uint1 = 0;
     uint32 uint2 = 0;
+    int32 int1 = 0;
     bool flag1 = false;
     bool flag2 = false;
 };

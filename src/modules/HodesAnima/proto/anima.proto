@@ -113,6 +113,13 @@ message GoalProjection {
   string status = 4;
 }
 
+message MemoryProjection {
+  string summary = 1;
+  string player_name = 2;
+  float importance = 3;
+  string tier = 4;
+}
+
 message SoulSnapshot {
   CharacterIdentity identity = 1;
   string soul_id = 2;
@@ -129,6 +136,7 @@ message SoulSnapshot {
   string current_activity = 13;
   repeated RelationshipProjection relationships = 14;
   repeated GoalProjection goals = 15;
+  repeated MemoryProjection recent_memories = 16;
 }
 
 message GoalChanged {
@@ -189,6 +197,49 @@ message BridgeReplyEnvelope {
   string payload_json = 2;
 }
 
+message SoulMutationRequest {
+  string mutation_type = 1; // adjust_friendship | record_memory | record_activity
+  uint64 character_guid = 2;
+  string player_name = 3;
+  int32 delta = 4;
+  string summary = 5;
+  float importance = 6;
+  string tier = 7;
+  string zone = 8;
+  string channel = 9;
+}
+
+message LlmDecisionRequest {
+  string request_id = 1;
+  uint64 character_guid = 2;
+  string bot_name = 3;
+  string question = 4;
+  string reply_event = 5;
+  string memory_scope = 6; // short | episodic | both | none
+  string player_name = 7;
+  repeated string choices = 8;
+  string context_json = 9;
+}
+
+message DomainEventPush {
+  string event_name = 1; // soul.friendship_changed | soul.goal_changed
+  uint64 character_guid = 2;
+  string soul_id = 3;
+  string payload_json = 4;
+}
+
+message LlmDecisionReply {
+  string request_id = 1;
+  uint64 character_guid = 2;
+  string reply_event = 3;
+  string choice = 4;
+  string reasoning = 5;
+  string say = 6;
+  bool ok = 7;
+  string error = 8;
+  string context_json = 9;
+}
+
 message WorldEnvelope {
   EnvelopeHeader header = 1;
   oneof payload {
@@ -199,6 +250,8 @@ message WorldEnvelope {
     WorldFact world_fact = 14;
     ActionResult action_result = 15;
     BridgeEventEnvelope bridge_event = 16;
+    SoulMutationRequest soul_mutation = 17;
+    LlmDecisionRequest llm_decision_request = 18;
     Ack ack = 20;
     Heartbeat heartbeat = 21;
     Error error = 22;
@@ -214,6 +267,8 @@ message ServiceEnvelope {
     ChatReply chat_reply = 13;
     ActionProposal action_proposal = 14;
     BridgeReplyEnvelope bridge_reply = 15;
+    DomainEventPush domain_event = 16;
+    LlmDecisionReply llm_decision_reply = 17;
     Ack ack = 20;
     Heartbeat heartbeat = 21;
     Error error = 22;
