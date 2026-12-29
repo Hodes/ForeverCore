@@ -16,7 +16,11 @@
 #include <string>
 #include <thread>
 
+#ifdef _WIN32
+#define HODES_API extern "C" __declspec(dllexport)
+#else
 #define HODES_API extern "C" __attribute__((visibility("default")))
+#endif
 
 namespace {
 

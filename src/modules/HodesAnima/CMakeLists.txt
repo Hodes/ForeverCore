@@ -52,11 +52,20 @@ if(BUILD_HODES_ANIMA_PYTHON)
 endif()
 
 if(BUILD_HODES_ANIMA_GRPC)
-  find_package(PkgConfig REQUIRED)
   find_package(Threads REQUIRED)
-  pkg_check_modules(HODES_GRPC REQUIRED IMPORTED_TARGET grpc++ protobuf)
-  find_program(HODES_PROTOC NAMES protoc REQUIRED)
-  find_program(HODES_GRPC_CPP_PLUGIN NAMES grpc_cpp_plugin REQUIRED)
+  if(WIN32 OR MSVC)
+    find_package(Protobuf CONFIG REQUIRED)
+    find_package(gRPC CONFIG REQUIRED)
+    set(HODES_GRPC_TARGET gRPC::grpc++ protobuf::libprotobuf)
+    set(HODES_PROTOC "$<TARGET_FILE:protobuf::protoc>")
+    set(HODES_GRPC_CPP_PLUGIN "$<TARGET_FILE:gRPC::grpc_cpp_plugin>")
+  else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(HODES_GRPC REQUIRED IMPORTED_TARGET grpc++ protobuf)
+    set(HODES_GRPC_TARGET PkgConfig::HODES_GRPC)
+    find_program(HODES_PROTOC NAMES protoc REQUIRED)
+    find_program(HODES_GRPC_CPP_PLUGIN NAMES grpc_cpp_plugin REQUIRED)
+  endif()
 
   set(HODES_PROTO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/proto")
   set(HODES_PROTO_FILE "${HODES_PROTO_DIR}/anima.proto")
@@ -102,10 +111,12 @@ if(BUILD_HODES_ANIMA_GRPC)
       "${CMAKE_CURRENT_SOURCE_DIR}"
       "${HODES_PROTO_GEN_DIR}"
   )
-  target_compile_options(hodes_anima_grpc
-    PRIVATE
-      -fvisibility=hidden
-  )
+  if(NOT MSVC)
+    target_compile_options(hodes_anima_grpc
+      PRIVATE
+        -fvisibility=hidden
+    )
+  endif()
   set_target_properties(hodes_anima_grpc
     PROPERTIES
       CXX_STANDARD 20
@@ -113,16 +124,18 @@ if(BUILD_HODES_ANIMA_GRPC)
   )
   target_link_libraries(hodes_anima_grpc
     PRIVATE
-      PkgConfig::HODES_GRPC
+      ${HODES_GRPC_TARGET}
       Threads::Threads
   )
-  install(TARGETS hodes_anima_grpc LIBRARY DESTINATION lib)
+  install(TARGETS hodes_anima_grpc RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
 
   add_dependencies(hodes-anima hodes_anima_grpc)
-  target_link_libraries(hodes-anima
-    PRIVATE
-      ${CMAKE_DL_LIBS}
-  )
+  if(NOT WIN32)
+    target_link_libraries(hodes-anima
+      PRIVATE
+        ${CMAKE_DL_LIBS}
+    )
+  endif()
   target_compile_definitions(hodes-anima
     PRIVATE
       HODES_ANIMA_WITH_GRPC=1

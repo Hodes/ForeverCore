@@ -17,7 +17,11 @@
 #include <unordered_set>
 
 #ifdef HODES_ANIMA_WITH_GRPC
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #endif
 
 #ifndef HODES_ANIMA_PROTO_SHA256
@@ -325,6 +329,22 @@ bool EnsurePluginLoaded()
         return false;
     g_api.load_attempted = true;
 
+#ifdef _WIN32
+    HMODULE mod = LoadLibraryA("hodes_anima_grpc.dll");
+    if (!mod)
+        mod = LoadLibraryA("./hodes_anima_grpc.dll");
+    if (!mod)
+        mod = LoadLibraryA("lib/hodes_anima_grpc.dll");
+    void* h = static_cast<void*>(mod);
+    if (!h)
+    {
+        g_api.load_error = "LoadLibraryA(hodes_anima_grpc.dll) failed";
+        TC_LOG_WARN("server.loading", "[HodesAnima][gRPC] Plugin load failed (degrading cleanly): {}", g_api.load_error);
+        return false;
+    }
+
+    auto sym = [mod](char const* name) -> void* { return reinterpret_cast<void*>(GetProcAddress(mod, name)); };
+#else
     void* h = dlopen("libhodes_anima_grpc.so", RTLD_NOW | RTLD_LOCAL);
     if (!h)
         h = dlopen("/opt/forever/lib/libhodes_anima_grpc.so", RTLD_NOW | RTLD_LOCAL);
@@ -337,6 +357,7 @@ bool EnsurePluginLoaded()
     }
 
     auto sym = [h](char const* name) -> void* { return dlsym(h, name); };
+#endif
     g_api.handle = h;
     g_api.start = reinterpret_cast<FnStart>(sym("hodes_grpc_start"));
     g_api.shutdown = reinterpret_cast<FnShutdown>(sym("hodes_grpc_shutdown"));
