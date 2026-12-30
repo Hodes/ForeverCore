@@ -629,6 +629,29 @@ Playerbot::AnimaHooks::ActionEffectData DictToEffect(py::dict const& d)
         if (p.contains("spell_id")) eff.uint2 = p["spell_id"].cast<uint32>();
         if (p.contains("target_guid")) eff.uint1 = p["target_guid"].cast<uint64>();
     }
+    else if (eff.kind == "use_item")
+    {
+        if (p.contains("item_entry")) eff.uint2 = p["item_entry"].cast<uint32>();
+        if (p.contains("target_guid")) eff.uint1 = p["target_guid"].cast<uint64>();
+    }
+    else if (eff.kind == "stop_movement")
+    {
+        if (p.contains("clear_generators")) eff.flag1 = p["clear_generators"].cast<bool>();
+    }
+    else if (eff.kind == "follow")
+    {
+        if (p.contains("target_guid")) eff.uint1 = p["target_guid"].cast<uint64>();
+        if (p.contains("distance_yd")) eff.num1 = p["distance_yd"].cast<float>();
+        if (p.contains("angle_rad")) eff.num2 = p["angle_rad"].cast<float>();
+    }
+    else if (eff.kind == "start_attack")
+    {
+        if (p.contains("target_guid")) eff.uint1 = p["target_guid"].cast<uint64>();
+    }
+    else if (eff.kind == "cancel_aura")
+    {
+        if (p.contains("spell_id")) eff.uint2 = p["spell_id"].cast<uint32>();
+    }
     else if (eff.kind == "move_to")
     {
         if (p.contains("x")) eff.num1 = p["x"].cast<float>();
@@ -1125,6 +1148,12 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                         bot["in_combat"] = q.in_combat;
                         bot["is_moving"] = q.is_moving;
                         bot["is_mounted"] = q.is_mounted;
+                        bot["is_casting"] = q.is_casting;
+                        bot["current_cast_spell_id"] = q.current_cast_spell_id;
+                        bot["is_swimming"] = q.is_swimming;
+                        bot["is_underwater"] = q.is_underwater;
+                        bot["is_rooted"] = q.is_rooted;
+                        bot["stand_state"] = q.stand_state;
                         bot["in_instance"] = q.in_instance;
                         bot["in_group"] = q.in_group;
                         bot["party_mode"] = q.party_mode;
@@ -1215,9 +1244,12 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                             {
                                 py::dict d;
                                 d["spell_id"] = b.spell_id;
+                                d["spell_name"] = b.spell_name;
                                 d["caster_guid"] = b.caster_guid;
                                 d["is_positive"] = b.is_positive;
                                 d["duration_ms"] = b.duration_ms;
+                                d["dispel_type"] = b.dispel_type;
+                                d["stacks"] = b.stacks;
                                 bl.append(std::move(d));
                             }
                             world["buffs"] = std::move(bl);

@@ -95,9 +95,12 @@ struct ObjectSummary
 struct BuffSummary
 {
     uint32 spell_id = 0;
+    std::string spell_name;
     uint64 caster_guid = 0;
     bool is_positive = true;
     int32 duration_ms = 0;
+    uint8 dispel_type = 0;
+    uint8 stacks = 1;
 };
 
 struct CombatMetricsData
@@ -128,6 +131,12 @@ struct TickQuery
     bool in_combat = false;
     bool is_moving = false;
     bool is_mounted = false;
+    bool is_casting = false;
+    uint32 current_cast_spell_id = 0;
+    bool is_swimming = false;
+    bool is_underwater = false;
+    bool is_rooted = false;
+    uint8 stand_state = 0;
     bool in_instance = false;
     bool in_group = false;
     std::string party_mode = "controlled";
