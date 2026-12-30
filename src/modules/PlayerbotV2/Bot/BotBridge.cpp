@@ -3296,7 +3296,6 @@ bool BotBridge::ReportChannelRoute(Player* sender, std::string const& channel, s
     if (!ChatOn() || !sender || text.empty() || candidates.empty())
         return false;
     Event e;
-    e.id = NextId();
     e.type = "channel_route";
     e.fields.emplace_back("channel", channel);
     e.fields.emplace_back("from", sender->GetName());
@@ -3318,8 +3317,8 @@ bool BotBridge::ReportChannelRoute(Player* sender, std::string const& channel, s
             + ",\"account\":" + std::to_string(acct)
             + ",\"account_kind\":\"" + kind + "\""
             + ",\"bot\":\"" + JsonEscape(p->GetName()) + "\""
-            + ",\"class\":\"" + ClassWord(p->GetClass()) + "\""
-            + ",\"race\":\"" + RaceWord(p->GetRace()) + "\""
+            + ",\"class\":\"" + ClassName(p->GetClass()) + "\""
+            + ",\"race\":\"" + RaceName(p->GetRace()) + "\""
             + ",\"gender\":\"" + (p->GetGender() == GENDER_FEMALE ? "female" : "male") + "\""
             + ",\"level\":" + std::to_string(p->GetLevel())
             + ",\"zone\":\"" + JsonEscape(AreaName(p->GetZoneId())) + "\""
