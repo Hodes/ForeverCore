@@ -122,6 +122,7 @@ struct TickQuery
     uint64 bot_guid = 0;
     std::string bot_name;
     std::string bot_class;
+    std::string gender;
     uint32 spec = 0;
     uint32 level = 1;
     std::string zone;
@@ -219,6 +220,7 @@ struct SocialObserveEvent
     bool is_pool_account = false;
     std::string bot_name;
     std::string bot_class;
+    std::string gender;
     uint32 spec = 0;
     uint32 level = 1;
     std::string zone;
@@ -258,6 +260,7 @@ struct CombatRuleQuery
     uint64 bot_guid = 0;
     std::string bot_name;
     std::string bot_class;
+    std::string gender;
     uint32 spec = 0;
     uint32 level = 1;
     int32 hp_pct = 100;
@@ -289,6 +292,7 @@ using WorldEventFn = void(*)(WorldEventNotice const& ev);
 using TradeSnapshotFn = void(*)(TradeOfferSnapshot const& snap);
 using QueueMomentBridgeFn = bool(*)(uint64 bot_guid, std::string const& what, std::string const& detail,
                                     std::string const& example, bool& out_moments_on);
+using NoteRecentChatBridgeFn = void(*)(std::string const& scope_key, std::string const& who, std::string const& text);
 using IsBotPlayerFn = bool(*)(uint64 bot_guid);
 
 void RegisterSocialObserveHook(SocialObserveFn fn);
@@ -340,6 +344,9 @@ void NotifyTradeSnapshot(TradeOfferSnapshot const& snap);
 void RegisterQueueMomentBridgeHook(QueueMomentBridgeFn fn);
 bool QueueMomentBridge(uint64 bot_guid, std::string const& what, std::string const& detail,
                        std::string const& example, bool& out_moments_on);
+
+void RegisterNoteRecentChatBridgeHook(NoteRecentChatBridgeFn fn);
+void NoteRecentChatBridge(std::string const& scope_key, std::string const& who, std::string const& text);
 
 void RegisterIsBotPlayerHook(IsBotPlayerFn fn);
 bool IsBotPlayer(uint64 bot_guid);

@@ -10,12 +10,50 @@
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 
+#include <cmath>
+
 namespace Playerbot::AnimaHooks {
+
+namespace {
+
+Emote ResolveNativeEmoteId(std::string const& name)
+{
+    if (name == "wave")     return EMOTE_ONESHOT_WAVE;
+    if (name == "cheer")    return EMOTE_ONESHOT_CHEER;
+    if (name == "laugh")    return EMOTE_ONESHOT_LAUGH;
+    if (name == "bow")      return EMOTE_ONESHOT_BOW;
+    if (name == "salute")   return EMOTE_ONESHOT_SALUTE;
+    if (name == "cry")      return EMOTE_ONESHOT_CRY;
+    if (name == "roar")     return EMOTE_ONESHOT_ROAR;
+    if (name == "dance")    return EMOTE_STATE_DANCE;
+    if (name == "yes" || name == "nod") return EMOTE_ONESHOT_YES;
+    if (name == "no")       return EMOTE_ONESHOT_NO;
+    if (name == "shrug" || name == "question" || name == "bored" || name == "ponder") return EMOTE_ONESHOT_QUESTION;
+    if (name == "point")    return EMOTE_ONESHOT_POINT;
+    if (name == "applaud" || name == "clap") return EMOTE_ONESHOT_APPLAUD;
+    if (name == "rude" || name == "glare") return EMOTE_ONESHOT_RUDE;
+    if (name == "flex")     return EMOTE_ONESHOT_FLEX;
+    if (name == "thank" || name == "thanks") return EMOTE_ONESHOT_BOW;
+    if (name == "eat" || name == "drink") return EMOTE_ONESHOT_EAT;
+    if (name == "kneel" || name == "pray") return EMOTE_ONESHOT_KNEEL;
+    if (name == "sleep" || name == "yawn" || name == "tired") return EMOTE_STATE_SLEEP;
+    if (name == "sit")      return EMOTE_STATE_SIT;
+    if (name == "shy")      return EMOTE_ONESHOT_SHY;
+    if (name == "beg")      return EMOTE_ONESHOT_BEG;
+    if (name == "chicken")  return EMOTE_ONESHOT_CHICKEN;
+    if (name == "shout" || name == "sing" || name == "whistle") return EMOTE_ONESHOT_SHOUT;
+    if (name == "train")    return EMOTE_ONESHOT_TRAIN;
+    if (name == "kiss")     return EMOTE_ONESHOT_KISS;
+    return EMOTE_ONESHOT_NONE;
+}
+
+} // namespace
 
 void FillTickQueryBasicState(BotSnapshotView const& s, BotAI const& ai, TickQuery& q)
 {
     q.bot_guid = s.guid().GetCounter();
     q.bot_name = s.name();
+    q.gender = (s.gender() == GENDER_FEMALE) ? "female" : "male";
     q.level = s.level();
     q.hp_pct = s.hp_pct();
     q.mana_pct = s.power_pct(POWER_MANA);
@@ -56,6 +94,28 @@ void FillTickQueryBasicState(BotSnapshotView const& s, BotAI const& ai, TickQuer
             q.buffs.push_back(std::move(b));
         }
     }
+    if ((caps & Cap_NearbyUnits) != 0 && q.nearby_units.empty())
+    {
+        auto push_unit = [&](NearbyUnit const& u, bool hostile, bool friendly) {
+            if (q.nearby_units.size() >= 24)
+                return;
+            UnitSummary us;
+            us.guid = u.guid.GetCounter();
+            us.entry = u.entry;
+            us.level = u.level;
+            us.hp_pct = u.hp_pct();
+            us.distance_yd = std::hypot(u.x - q.pos_x, u.y - q.pos_y);
+            us.is_player = u.is_player;
+            us.is_hostile = hostile;
+            us.is_friendly = friendly;
+            us.npc_flags = u.npc_flags;
+            q.nearby_units.push_back(std::move(us));
+        };
+        for (auto const& u : s.raw().combat.nearby_friends)
+            push_unit(u, false, true);
+        for (auto const& u : s.nearby_enemies())
+            push_unit(u, true, false);
+    }
 }
 
 void ApplyAnimaEffects(BotSnapshotView const& s,
@@ -73,9 +133,15 @@ void ApplyAnimaEffects(BotSnapshotView const& s,
             if (!queued && !moments_on && eff.flag1 && !eff.str3.empty())
                 emit.say(eff.str3);
         }
-        else if (eff.kind == "emote" && !eff.str1.empty())
+        else if (eff.kind == "emote" && (!eff.str1.empty() || !eff.str2.empty()))
         {
-            emit.emote_text(eff.str1);
+            Emote const em = !eff.str1.empty() ? ResolveNativeEmoteId(eff.str1) : EMOTE_ONESHOT_NONE;
+            if (em != EMOTE_ONESHOT_NONE)
+                emit.perform_emote(uint32(em));
+            if (!eff.str2.empty())
+                emit.emote_text(eff.str2);
+            else if (em == EMOTE_ONESHOT_NONE && !eff.str1.empty())
+                emit.emote_text(eff.str1);
         }
         else if (eff.kind == "chat" && !eff.str2.empty())
         {
@@ -102,6 +168,14 @@ void ApplyAnimaEffects(BotSnapshotView const& s,
         else if (eff.kind == "stand")
         {
             emit.stand();
+        }
+        else if (eff.kind == "sit")
+        {
+            emit.sit();
+        }
+        else if (eff.kind == "jump")
+        {
+            emit.jump(eff.num1 > 0.4f ? eff.num1 : 1.0f);
         }
         else if (eff.kind == "mount")
         {

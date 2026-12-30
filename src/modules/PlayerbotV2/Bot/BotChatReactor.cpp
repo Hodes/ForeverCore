@@ -1361,21 +1361,48 @@ void BotChatReactor::ReactGuild(Player* sender, uint64 guild_id, std::string con
         }
         V2::ChatSelector::PickResult const pick = V2::ChatSelector::Pick(cands, sctx, state_copy, now_ms);
         Player* best_bot = pick.chosen ? bot_map[pick.chosen] : nullptr;
-        if (best_bot && BotBridge::ReportChat(best_bot, sender, "guild", msg, std::string()))
+        bool sent = false;
+        if (!pick.direct_mention && cands.size() > 1 && BotBridge::ChatOn())
+        {
+            std::vector<Player*> pool;
+            pool.reserve(6);
+            auto push_unique = [&](Player* p) {
+                if (!p || pool.size() >= 6)
+                    return;
+                if (std::find(pool.begin(), pool.end(), p) == pool.end())
+                    pool.push_back(p);
+            };
+            if (state_copy.last_bot_id)
+                if (auto it = bot_map.find(state_copy.last_bot_id); it != bot_map.end())
+                    push_unique(it->second);
+            push_unique(best_bot);
+            for (auto const& c : cands)
+                if (auto it = bot_map.find(c.id); it != bot_map.end())
+                    push_unique(it->second);
+            std::string const scope_key = "guild:" + std::to_string(guild_id);
+            sent = BotBridge::ReportChannelRoute(sender, "guild", msg, pool, scope_key);
+        }
+        else if (best_bot)
+        {
+            sent = BotBridge::ReportChat(best_bot, sender, "guild", msg, std::string()) != 0;
+        }
+        if (sent)
         {
             {
                 std::lock_guard<std::mutex> lk(s_guild_react_mtx);
                 PruneStale(s_last_guild_react_ms, now_ms, 2u * kPerGuildReactCooldownMs, kReactMapPruneThreshold);
                 s_last_guild_react_ms[guild_id] = now_ms;
             }
+            if (pick.direct_mention && pick.chosen)
             {
                 std::lock_guard<std::mutex> lk(s_guild_sel_mtx);
                 if (s_guild_states.size() > 256)
                     s_guild_states.clear();
                 V2::ChatSelector::RecordReply(s_guild_states[guild_id], pick.chosen, now_ms, continue_window_ms);
             }
-            TC_LOG_INFO("playerbot.v2", "[guild/selector] {} selected for {} (score={}, direct={}, reason={})",
-                        best_bot->GetName(), sender->GetName(), pick.score, pick.direct_mention ? 1 : 0, pick.reason);
+            TC_LOG_INFO("playerbot.v2", "[guild/selector] {} selected for {} (score={}, direct={}, route={}, reason={})",
+                        best_bot ? best_bot->GetName() : "orchestrator", sender->GetName(), pick.score,
+                        pick.direct_mention ? 1 : 0, (!pick.direct_mention && cands.size() > 1) ? 1 : 0, pick.reason);
             return;
         }
     }

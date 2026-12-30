@@ -428,6 +428,9 @@ void Start(ConfigReader::BridgeConfig const& cfg, uint32 now_ms)
             return false;
         return BotBridge::ReportChat(bot, sender, ch, msg, std::string()) != 0;
     });
+    Playerbot::AnimaHooks::RegisterNoteRecentChatBridgeHook([](std::string const& scope_key, std::string const& who, std::string const& text) {
+        BotBridge::NoteRecentChat(scope_key, who, text);
+    });
     if (Playerbot::AnimaHooks::IsBridgeTransportAlive())
         TC_LOG_INFO("server.loading", "[PlayerbotV2] Bot bridge on (transport: HodesAnima gRPC active; fallback folder {}).",
                     g_dir.string());
@@ -3285,6 +3288,60 @@ void BotBridge::NoteRecentChat(std::string const& scope_key, std::string const& 
     if (scope_key.empty() || text.empty() || !Enabled())
         return;
     BridgeHodesExt::NoteRecentChat(scope_key, who, text, GameTime::GetGameTimeMS());
+}
+
+bool BotBridge::ReportChannelRoute(Player* sender, std::string const& channel, std::string const& text,
+                                   std::vector<Player*> const& candidates, std::string const& scope_key)
+{
+    if (!ChatOn() || !sender || text.empty() || candidates.empty())
+        return false;
+    Event e;
+    e.id = NextId();
+    e.type = "channel_route";
+    e.fields.emplace_back("channel", channel);
+    e.fields.emplace_back("from", sender->GetName());
+    e.fields.emplace_back("text", text.size() > 500 ? text.substr(0, 500) : text);
+    e.numbers.emplace_back("from_is_bot", (sender->GetSession() && sender->GetSession()->IsBot()) ? 1 : 0);
+
+    std::string cands_json = "[";
+    int added = 0;
+    for (Player* p : candidates)
+    {
+        if (!p || !p->IsInWorld() || added >= 6)
+            continue;
+        if (added > 0) cands_json += ",";
+        uint32 const acct = p->GetSession() ? p->GetSession()->GetAccountId() : 0;
+        char const* kind = acct > 0 ? (Services::Accounts().is_pool_account(acct) ? "pool" : "human") : "unknown";
+        float const dist = (p->GetMap() == sender->GetMap()) ? p->GetDistance(sender) : -1.0f;
+        std::string const doing = DoingText(p);
+        cands_json += "{\"guid\":" + std::to_string(p->GetGUID().GetCounter())
+            + ",\"account\":" + std::to_string(acct)
+            + ",\"account_kind\":\"" + kind + "\""
+            + ",\"bot\":\"" + JsonEscape(p->GetName()) + "\""
+            + ",\"class\":\"" + ClassWord(p->GetClass()) + "\""
+            + ",\"race\":\"" + RaceWord(p->GetRace()) + "\""
+            + ",\"gender\":\"" + (p->GetGender() == GENDER_FEMALE ? "female" : "male") + "\""
+            + ",\"level\":" + std::to_string(p->GetLevel())
+            + ",\"zone\":\"" + JsonEscape(AreaName(p->GetZoneId())) + "\""
+            + ",\"area\":\"" + JsonEscape(AreaName(p->GetAreaId())) + "\""
+            + ",\"doing\":\"" + JsonEscape(doing) + "\""
+            + ",\"dist\":" + std::to_string(int(dist)) + "}";
+        ++added;
+    }
+    cands_json += "]";
+    if (added == 0)
+        return false;
+    e.raw.emplace_back("candidates", std::move(cands_json));
+
+    uint32 const now_ms = GameTime::GetGameTimeMS();
+    if (!scope_key.empty())
+    {
+        if (std::string const rj = BridgeHodesExt::BuildRecentChatJson(scope_key, now_ms, sender->GetName(), text); !rj.empty())
+            e.raw.emplace_back("recent_chat", rj);
+        BotBridge::NoteRecentChat(scope_key, sender->GetName(), text);
+    }
+    Write(e);
+    return true;
 }
 
 void BotBridge::Update(uint32 now_ms)

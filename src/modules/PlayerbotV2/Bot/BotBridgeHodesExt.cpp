@@ -218,6 +218,8 @@ void FillBotExtras(Bridge::Event& e, Player* p, uint32& quest_id)
     else
         e.fields.emplace_back("account_kind", "unknown");
 
+    e.fields.emplace_back("gender", p->GetGender() == GENDER_FEMALE ? "female" : "male");
+
     e.numbers.emplace_back("hp_pct", int64(std::clamp(int(p->GetHealthPct()), 0, 100)));
     int64 mana_pct = -1;
     if (p->GetMaxPower(POWER_MANA) > 0)

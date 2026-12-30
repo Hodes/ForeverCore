@@ -6,12 +6,14 @@
 #include "Bag.h"
 #include "Chat.h"
 #include "ChatCommand.h"
+#include "ChatPackets.h"
 #include "Creature.h"
 #include "DB2Stores.h"
 #include "DB2Structure.h"
 #include "GameObject.h"
 #include "GameTime.h"
 #include "Group.h"
+#include "Guild.h"
 #include "Item.h"
 #include "ItemTemplate.h"
 #include "Log.h"
@@ -215,25 +217,107 @@ Playerbot::AnimaHooks::WorldEventNotice MakePlayerNotice(char const* event_name,
     return ev;
 }
 
+TextEmotes ResolveTextEmoteId(std::string const& name)
+{
+    if (name == "dance")    return TEXT_EMOTE_DANCE;
+    if (name == "wave")     return TEXT_EMOTE_WAVE;
+    if (name == "cheer")    return TEXT_EMOTE_CHEER;
+    if (name == "laugh")    return TEXT_EMOTE_LAUGH;
+    if (name == "bow")      return TEXT_EMOTE_BOW;
+    if (name == "salute")   return TEXT_EMOTE_SALUTE;
+    if (name == "cry")      return TEXT_EMOTE_CRY;
+    if (name == "roar")     return TEXT_EMOTE_ROAR;
+    if (name == "flex")     return TEXT_EMOTE_FLEX;
+    if (name == "shy")      return TEXT_EMOTE_SHY;
+    if (name == "applaud")  return TEXT_EMOTE_APPLAUD;
+    if (name == "clap")     return TEXT_EMOTE_CLAP;
+    if (name == "point")    return TEXT_EMOTE_POINT;
+    if (name == "kneel")    return TEXT_EMOTE_KNEEL;
+    if (name == "pray")     return TEXT_EMOTE_PRAY;
+    if (name == "eat")      return TEXT_EMOTE_EAT;
+    if (name == "drink")    return TEXT_EMOTE_DRINK;
+    if (name == "sit")      return TEXT_EMOTE_SIT;
+    if (name == "sleep")    return TEXT_EMOTE_SLEEP;
+    if (name == "yawn")     return TEXT_EMOTE_YAWN;
+    if (name == "tired")    return TEXT_EMOTE_TIRED;
+    if (name == "bored")    return TEXT_EMOTE_BORED;
+    if (name == "sigh")     return TEXT_EMOTE_SIGH;
+    if (name == "shrug")    return TEXT_EMOTE_SHRUG;
+    if (name == "ponder")   return TEXT_EMOTE_PONDER;
+    if (name == "sing")     return TEXT_EMOTE_SING;
+    if (name == "whistle")  return TEXT_EMOTE_WHISTLE;
+    if (name == "train")    return TEXT_EMOTE_TRAIN;
+    if (name == "joke")     return TEXT_EMOTE_JOKE;
+    if (name == "chicken")  return TEXT_EMOTE_CHICKEN;
+    if (name == "beg")      return TEXT_EMOTE_BEG;
+    if (name == "rude")     return TEXT_EMOTE_RUDE;
+    if (name == "wait")     return TEXT_EMOTE_WAIT;
+    if (name == "hungry")   return TEXT_EMOTE_HUNGRY;
+    if (name == "thirsty")  return TEXT_EMOTE_THIRSTY;
+    if (name == "mourn")    return TEXT_EMOTE_MOURN;
+    return TextEmotes(0);
+}
+
 Emote ResolveEmote(std::string const& name)
 {
-    if (name == "wave")   return EMOTE_ONESHOT_WAVE;
-    if (name == "cheer")  return EMOTE_ONESHOT_CHEER;
-    if (name == "laugh")  return EMOTE_ONESHOT_LAUGH;
-    if (name == "bow")    return EMOTE_ONESHOT_BOW;
-    if (name == "salute") return EMOTE_ONESHOT_SALUTE;
-    if (name == "cry")    return EMOTE_ONESHOT_CRY;
-    if (name == "roar")   return EMOTE_ONESHOT_ROAR;
-    if (name == "dance")  return EMOTE_ONESHOT_DANCE;
+    if (name == "wave")     return EMOTE_ONESHOT_WAVE;
+    if (name == "cheer")    return EMOTE_ONESHOT_CHEER;
+    if (name == "laugh")    return EMOTE_ONESHOT_LAUGH;
+    if (name == "bow")      return EMOTE_ONESHOT_BOW;
+    if (name == "salute")   return EMOTE_ONESHOT_SALUTE;
+    if (name == "cry")      return EMOTE_ONESHOT_CRY;
+    if (name == "roar")     return EMOTE_ONESHOT_ROAR;
+    if (name == "dance")    return EMOTE_STATE_DANCE;
     if (name == "yes" || name == "nod") return EMOTE_ONESHOT_YES;
-    if (name == "no")     return EMOTE_ONESHOT_NO;
-    if (name == "shrug" || name == "question") return EMOTE_ONESHOT_QUESTION;
-    if (name == "point")  return EMOTE_ONESHOT_POINT;
-    if (name == "applaud") return EMOTE_ONESHOT_APPLAUD;
+    if (name == "no")       return EMOTE_ONESHOT_NO;
+    if (name == "shrug" || name == "question" || name == "bored" || name == "ponder") return EMOTE_ONESHOT_QUESTION;
+    if (name == "point")    return EMOTE_ONESHOT_POINT;
+    if (name == "applaud" || name == "clap") return EMOTE_ONESHOT_APPLAUD;
     if (name == "rude" || name == "glare") return EMOTE_ONESHOT_RUDE;
-    if (name == "flex")   return EMOTE_ONESHOT_FLEX;
+    if (name == "flex")     return EMOTE_ONESHOT_FLEX;
     if (name == "thank" || name == "thanks") return EMOTE_ONESHOT_BOW;
+    if (name == "eat")      return EMOTE_ONESHOT_EAT;
+    if (name == "drink")    return EMOTE_ONESHOT_EAT;
+    if (name == "kneel" || name == "pray") return EMOTE_ONESHOT_KNEEL;
+    if (name == "sleep" || name == "yawn" || name == "tired") return EMOTE_STATE_SLEEP;
+    if (name == "sit")      return EMOTE_STATE_SIT;
+    if (name == "shy")      return EMOTE_ONESHOT_SHY;
+    if (name == "beg")      return EMOTE_ONESHOT_BEG;
+    if (name == "chicken")  return EMOTE_ONESHOT_CHICKEN;
+    if (name == "shout" || name == "sing" || name == "whistle") return EMOTE_ONESHOT_SHOUT;
+    if (name == "train")    return EMOTE_ONESHOT_TRAIN;
+    if (name == "kiss")     return EMOTE_ONESHOT_KISS;
     return EMOTE_ONESHOT_NONE;
+}
+
+bool ResolveSafeNearPoint(Player* bot, WorldObject const* target, float radius, float& out_x, float& out_y, float& out_z)
+{
+    if (!target)
+        return false;
+    out_x = target->GetPositionX();
+    out_y = target->GetPositionY();
+    out_z = target->GetPositionZ();
+    if (!bot || radius <= 0.1f)
+        return true;
+
+    float const base_angle = float(bot->GetGUID().GetCounter() % 360) * float(M_PI / 180.0);
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        float const r = attempt == 0 ? radius : (radius * 0.5f);
+        for (int i = 0; i < 8; ++i)
+        {
+            float const ang = base_angle + float(i) * float(M_PI / 4.0);
+            float tx = 0.0f, ty = 0.0f, tz = 0.0f;
+            target->GetNearPoint(bot, tx, ty, tz, r, ang);
+            if (!target->IsWithinLOS(tx, ty, tz))
+                continue;
+            out_x = tx;
+            out_y = ty;
+            out_z = tz;
+            return true;
+        }
+    }
+    return true;
 }
 
 uint32 PickRoleSpell(Player* player, std::string const& role);
@@ -453,8 +537,100 @@ void ExecutePendingEffect(HodesAnima::Runtime::PendingWorldEffect const& item)
 
     if (eff.kind == "emote")
     {
-        if (Emote em = ResolveEmote(eff.str1); em != EMOTE_ONESHOT_NONE)
+        if (!p->IsAlive())
+            return;
+        if (!p->IsInCombat() && !p->IsInFlight())
+            p->StopMoving();
+
+        TextEmotes const te_id = !eff.str1.empty() ? ResolveTextEmoteId(eff.str1) : TextEmotes(0);
+        if (te_id != TextEmotes(0))
+        {
+            if (EmotesTextEntry const* em = sEmotesTextStore.LookupEntry(te_id))
+            {
+                Emote const emote = static_cast<Emote>(em->EmoteID);
+                switch (emote)
+                {
+                    case EMOTE_STATE_SIT:
+                        if (!p->IsMounted() && !p->IsInCombat())
+                            p->SetStandState(UNIT_STAND_STATE_SIT);
+                        break;
+                    case EMOTE_STATE_SLEEP:
+                        if (!p->IsMounted() && !p->IsInCombat())
+                            p->SetStandState(UNIT_STAND_STATE_SLEEP);
+                        break;
+                    case EMOTE_STATE_KNEEL:
+                        if (!p->IsMounted() && !p->IsInCombat())
+                            p->SetStandState(UNIT_STAND_STATE_KNEEL);
+                        break;
+                    case EMOTE_STATE_DANCE:
+                    case EMOTE_STATE_READ:
+                    case EMOTE_STATE_LEAN:
+                        p->SetEmoteState(emote);
+                        break;
+                    case EMOTE_ONESHOT_NONE:
+                        break;
+                    default:
+                        p->HandleEmoteCommand(emote);
+                        break;
+                }
+                if (eff.str2.empty())
+                {
+                    WorldPackets::Chat::STextEmote textEmote;
+                    textEmote.SourceGUID = p->GetGUID();
+                    textEmote.SourceAccountGUID = p->GetSession() ? p->GetSession()->GetAccountGUID() : ObjectGuid::Empty;
+                    textEmote.TargetGUID = ObjectGuid::Empty;
+                    textEmote.EmoteID = te_id;
+                    textEmote.SoundIndex = 0;
+                    p->SendMessageToSetInRange(textEmote.Write(), sWorld->getFloatConfig(CONFIG_LISTEN_RANGE_TEXTEMOTE), true);
+                }
+                else
+                    p->TextEmote(eff.str2);
+                return;
+            }
+        }
+
+        Emote const em = !eff.str1.empty() ? ResolveEmote(eff.str1) : EMOTE_ONESHOT_NONE;
+        if (em != EMOTE_ONESHOT_NONE)
             p->HandleEmoteCommand(em);
+        if (!eff.str2.empty())
+            p->TextEmote(eff.str2);
+        else if (em == EMOTE_ONESHOT_NONE && !eff.str1.empty())
+            p->TextEmote(eff.str1);
+        return;
+    }
+
+    if (eff.kind == "sit")
+    {
+        if (p->IsAlive() && !p->IsInCombat())
+        {
+            p->StopMoving();
+            p->SetStandState(UNIT_STAND_STATE_SIT);
+        }
+        return;
+    }
+
+    if (eff.kind == "stand")
+    {
+        if (p->IsAlive())
+            p->SetStandState(UNIT_STAND_STATE_STAND);
+        return;
+    }
+
+    if (eff.kind == "jump")
+    {
+        if (p->IsAlive() && !p->IsInWater() && !p->IsInFlight())
+        {
+            p->SetEmoteState(EMOTE_ONESHOT_NONE);
+            if (p->GetStandState() != UNIT_STAND_STATE_STAND)
+                p->SetStandState(UNIT_STAND_STATE_STAND);
+            Position dest = p->GetPosition();
+            float const fwd = std::clamp(eff.num1 > 0.35f ? eff.num1 : 0.6f, 0.35f, 6.0f);
+            float dx = dest.GetPositionX(), dy = dest.GetPositionY(), dz = dest.GetPositionZ();
+            p->GetNearPoint(p, dx, dy, dz, fwd, p->GetOrientation());
+            if (p->IsWithinLOS(dx, dy, dz))
+                dest.Relocate(dx, dy, dz, p->GetOrientation());
+            p->GetMotionMaster()->MoveJump(0, dest, fwd > 1.0f ? 7.0f : 3.5f, 1.8f, 2.5f);
+        }
         return;
     }
 
@@ -557,9 +733,13 @@ void ExecutePendingEffect(HodesAnima::Runtime::PendingWorldEffect const& item)
             if (target && target->GetMap() == p->GetMap() && p->IsAlive())
             {
                 if (op == "follow")
-                    p->GetMotionMaster()->MoveFollow(target, 3.0f, float(M_PI));
+                    p->GetMotionMaster()->MoveFollow(target, eff.num1 > 0.1f ? eff.num1 : 3.0f, float(M_PI));
                 else
-                    p->GetMotionMaster()->MovePoint(0, target->GetPositionX(), target->GetPositionY(), target->GetPositionZ());
+                {
+                    float tx = 0.0f, ty = 0.0f, tz = 0.0f;
+                    ResolveSafeNearPoint(p, target, eff.num1, tx, ty, tz);
+                    p->GetMotionMaster()->MovePoint(0, tx, ty, tz, true);
+                }
             }
             return;
         }
@@ -571,7 +751,66 @@ void ExecutePendingEffect(HodesAnima::Runtime::PendingWorldEffect const& item)
             if (!u && eff.uint1 > 0)
                 u = ObjectAccessor::FindPlayer(ObjectGuid::Create<HighGuid::Player>(eff.uint1));
             if (u)
-                p->GetMotionMaster()->MovePoint(0, u->GetPositionX(), u->GetPositionY(), u->GetPositionZ());
+            {
+                float tx = 0.0f, ty = 0.0f, tz = 0.0f;
+                ResolveSafeNearPoint(p, u, eff.num1, tx, ty, tz);
+                p->GetMotionMaster()->MovePoint(0, tx, ty, tz, true);
+            }
+            return;
+        }
+        if (op == "sit")
+        {
+            if (p->IsAlive() && !p->IsInCombat())
+            {
+                p->StopMoving();
+                p->SetStandState(UNIT_STAND_STATE_SIT);
+            }
+            return;
+        }
+        if (op == "stand")
+        {
+            if (p->IsAlive())
+                p->SetStandState(UNIT_STAND_STATE_STAND);
+            return;
+        }
+        if (op == "attack_mob")
+        {
+            if (!p->IsAlive() || p->IsInCombat() || !p->GetMap() || p->GetMap()->Instanceable())
+                return;
+            std::list<Creature*> mobs;
+            FindCreatureOptions opts;
+            opts.IsAlive = FindCreatureAliveState::Alive;
+            p->GetCreatureListWithOptionsInGrid(mobs, 18.0f, opts);
+            Creature* best = nullptr;
+            float best_d = 19.0f;
+            for (Creature* c : mobs)
+            {
+                if (!c || c->IsElite() || c->IsCivilian())
+                    continue;
+                if (c->GetLevel() > p->GetLevel() + 1)
+                    continue;
+                if (!p->IsValidAttackTarget(c))
+                    continue;
+                if (eff.int1 > 0 && c->GetEntry() == uint32(eff.int1))
+                {
+                    best = c;
+                    break;
+                }
+                float const d = p->GetDistance(c);
+                if (d < best_d)
+                {
+                    best_d = d;
+                    best = c;
+                }
+            }
+            if (best)
+            {
+                p->SetEmoteState(EMOTE_ONESHOT_NONE);
+                if (p->GetStandState() != UNIT_STAND_STATE_STAND)
+                    p->SetStandState(UNIT_STAND_STATE_STAND);
+                p->Attack(best, true);
+                p->GetMotionMaster()->MoveChase(best);
+            }
             return;
         }
         if (op == "stay")
@@ -918,6 +1157,20 @@ public:
         HodesAnima::Runtime::EmitWorldEvent(ev);
 #else
         (void)msg;
+#endif
+    }
+
+    void OnChat(Player* player, uint32 /*type*/, uint32 /*lang*/, std::string& msg, Guild* guild) override
+    {
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+        if (!player || !guild || msg.empty())
+            return;
+        if (msg.front() == ';' || msg.front() == '.' || msg.front() == '/')
+            return;
+        Playerbot::AnimaHooks::NoteRecentChatBridge(
+            "guild:" + std::to_string(guild->GetId()), player->GetName(), msg);
+#else
+        (void)player; (void)msg; (void)guild;
 #endif
     }
 

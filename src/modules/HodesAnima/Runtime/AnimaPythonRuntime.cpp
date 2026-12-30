@@ -621,6 +621,11 @@ Playerbot::AnimaHooks::ActionEffectData DictToEffect(py::dict const& d)
     else if (eff.kind == "emote")
     {
         if (p.contains("name")) eff.str1 = p["name"].cast<std::string>();
+        if (p.contains("text")) eff.str2 = p["text"].cast<std::string>();
+    }
+    else if (eff.kind == "jump")
+    {
+        if (p.contains("forward")) eff.num1 = p["forward"].cast<float>();
     }
     else if (eff.kind == "cast_spell")
     {
@@ -744,6 +749,8 @@ Playerbot::AnimaHooks::ActionEffectData DictToEffect(py::dict const& d)
                 eff.str2 = p["target"].cast<std::string>();
         }
         if (p.contains("caller_name")) eff.str4 = p["caller_name"].cast<std::string>();
+        if (p.contains("radius"))      eff.num1 = p["radius"].cast<float>();
+        if (p.contains("forward"))     eff.num1 = p["forward"].cast<float>();
         for (char const* key : { "mode", "stance", "formation", "spacing", "command", "value" })
             if (p.contains(key)) eff.str2 = p[key].cast<std::string>();
         if (p.contains("distance_yd")) eff.num1 = p["distance_yd"].cast<float>();
@@ -1139,6 +1146,8 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                         bot["guid"] = q.bot_guid;
                         bot["name"] = q.bot_name;
                         bot["bot_class"] = q.bot_class;
+                        if (!q.gender.empty())
+                            bot["gender"] = q.gender;
                         bot["spec"] = q.spec;
                         bot["level"] = q.level;
                         bot["zone"] = q.zone;
@@ -1281,6 +1290,8 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                                 continue;
                             if (eff.kind == "plan_command" || eff.kind == "cast_spell" ||
                                 eff.kind == "stop_attack" || eff.kind == "hold_position" ||
+                                eff.kind == "emote" || eff.kind == "jump" ||
+                                eff.kind == "sit" || eff.kind == "stand" ||
                                 (eff.kind == "move_to" && q.hook_name == "group.tick"))
                             {
                                 QueuePendingEffect(q.bot_guid, std::move(eff));
@@ -1447,6 +1458,8 @@ void WorkerMain(std::string root, std::string scripts_dir, std::string mode, uin
                         bot["guid"] = q.bot_guid;
                         bot["name"] = q.bot_name;
                         bot["bot_class"] = q.bot_class;
+                        if (!q.gender.empty())
+                            bot["gender"] = q.gender;
                         bot["spec"] = q.spec;
                         bot["level"] = q.level;
                         bot["hp_pct"] = q.hp_pct;
@@ -2137,6 +2150,9 @@ bool HasActiveHook(char const* hook_name)
             std::strcmp(hook_name, "social.chat_received") == 0 ||
             std::strcmp(hook_name, "spell.cast") == 0 ||
             std::strcmp(hook_name, "plan.llm_decision") == 0 ||
+            std::strcmp(hook_name, "plan.memory_recalled") == 0 ||
+            std::strcmp(hook_name, "plan.replan_result") == 0 ||
+            std::strcmp(hook_name, "idle.antics_plan") == 0 ||
             std::strcmp(hook_name, "plan.control_result") == 0 ||
             std::strcmp(hook_name, "world.loot_item") == 0)
             return true;

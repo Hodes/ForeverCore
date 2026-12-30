@@ -106,6 +106,11 @@ public:
     // Any thread: record a chat line into the lightweight recent-context ring buffer for that channel scope.
     static void NoteRecentChat(std::string const& scope_key, std::string const& who, std::string const& text);
 
+    // World thread: send a single contextual routing event (`channel_route`) with recent chat and up to 6 candidates
+    // so the external LLM pre-filter decides which bot(s) should respond.
+    static bool ReportChannelRoute(Player* sender, std::string const& channel, std::string const& text,
+                                   std::vector<Player*> const& candidates, std::string const& scope_key);
+
     // World thread, from Module::OnWorldUpdate: writes queued events, reads new reply lines, status every 10 s.
     static void Update(uint32 now_ms);
 

@@ -33,6 +33,7 @@ std::atomic<TickDecisionFn> g_tickDecisionHook{ nullptr };
 std::atomic<WorldEventFn> g_worldEventHook{ nullptr };
 std::atomic<TradeSnapshotFn> g_tradeSnapshotHook{ nullptr };
 std::atomic<QueueMomentBridgeFn> g_queueMomentBridgeHook{ nullptr };
+std::atomic<NoteRecentChatBridgeFn> g_noteRecentChatBridgeHook{ nullptr };
 std::atomic<IsBotPlayerFn> g_isBotPlayerHook{ nullptr };
 }
 
@@ -240,6 +241,17 @@ bool QueueMomentBridge(uint64 bot_guid, std::string const& what, std::string con
     return false;
 }
 
+void RegisterNoteRecentChatBridgeHook(NoteRecentChatBridgeFn fn)
+{
+    g_noteRecentChatBridgeHook.store(fn, std::memory_order_release);
+}
+
+void NoteRecentChatBridge(std::string const& scope_key, std::string const& who, std::string const& text)
+{
+    if (NoteRecentChatBridgeFn fn = g_noteRecentChatBridgeHook.load(std::memory_order_acquire))
+        fn(scope_key, who, text);
+}
+
 void RegisterIsBotPlayerHook(IsBotPlayerFn fn)
 {
     g_isBotPlayerHook.store(fn, std::memory_order_release);
@@ -283,7 +295,24 @@ bool ApplyPlanControl(uint64 bot_guid, std::string const& caller, std::string co
     if (op == "follow" || op == "travel_to_player")
     {
         if (!value.empty() && value != caller)
+        {
+            if (op == "follow")
+            {
+                Player* follow_target = ObjectAccessor::FindPlayerByName(value);
+                if (follow_target && follow_target != bot &&
+                    bot->GetGroup() && follow_target->GetGroup() == bot->GetGroup() &&
+                    follow_target->GetMap() == bot->GetMap() && bot->IsAlive())
+                {
+                    float const dist = ai->follow_distance() > 0.f ? ai->follow_distance() : 4.0f;
+                    ai->clear_manual_travel();
+                    ai->set_party_mode(BotAI::PartyMode::Controlled, true);
+                    ai->enter_manual(BotAI::OwnerCommand::Follow, follow_target->GetGUID(), GameTime::GetGameTimeMS());
+                    bot->GetMotionMaster()->MoveFollow(follow_target, dist, float(M_PI));
+                    return true;
+                }
+            }
             return false;
+        }
         if (bot->GetMap() && sender->GetMap() && !bot->GetMap()->Instanceable() && !sender->GetMap()->Instanceable() &&
             (sender->GetMap() != bot->GetMap() || bot->GetDistance(sender) > 80.0f))
         {
