@@ -304,6 +304,7 @@ local function RefreshStance()
         local k = Cmd.StanceKey()
         if stanceBtn.FBSetRow then stanceBtn:FBSetRow(k == "aggressive" and 6 or k == "nofight" and 7 or 5) end
     end
+    if Cmd.ns.Bar and Cmd.ns.Bar.RefreshStance then Cmd.ns.Bar.RefreshStance() end
 end
 -- One step on (back with step -1), or straight to a stance key, and send it to the group. Cmd.GroupOrder is set below GroupOrder.
 function Cmd.SetStance(step, key)
@@ -886,6 +887,18 @@ local function MakeSecureOrderButton(parent, text, width, order, height)
     RefreshOrderMacros()
     return b
 end
+Cmd.ns.RegisterSecureOrder = function(b, order)
+    b.orderText = order
+    b:RegisterForClicks("AnyUp", "AnyDown")
+    secureOrders[#secureOrders + 1] = b
+    RefreshOrderMacros()
+end
+Cmd.ns.SetStance = Cmd.SetStance
+Cmd.ns.StanceKey = Cmd.StanceKey
+Cmd.ns.LeadClick = function(btn) UI.LeadClick(btn) end
+Cmd.ns.LeadPausedByOrder = function() UI.LeadPausedByOrder() end
+Cmd.ns.GetLeadState = function() return UI.leadState end
+Cmd.ns.ToggleMainWindow = function() UI.SetWindowShown(not (frame and frame:IsShown())) end
 
 do   -- kept out of the main chunk: Lua 5.1 allows 200 locals there
 local orderMacroFrame = CreateFrame("Frame")
@@ -1612,6 +1625,7 @@ function UI.RefreshLead()
     else
         b:SetText(L["short:Tank leads"]); b:FBSetRow(ROW_NORMAL)
     end
+    if Cmd.ns.Bar and Cmd.ns.Bar.RefreshLead then Cmd.ns.Bar.RefreshLead() end
 end
 function UI.LeadClick(button)
     local inGroup = (IsInRaid and IsInRaid()) or (IsInGroup and IsInGroup()) or (GetNumPartyMembers and GetNumPartyMembers() > 0)
@@ -2416,6 +2430,8 @@ local function ToggleMinimapMenu()
             { L["Call saved bots"], function() ServerCommand(".bot summon saved") end },
             { L["Dismiss all bots"], function() ServerCommand(".bot dismiss all") end },
             { CombatPlates.Label(), CombatPlates.Toggle, "plates" },
+            { Cmd.ns.Bar and Cmd.ns.Bar.LabelShown() or L["Show order bar"], function() if Cmd.ns.Bar then Cmd.ns.Bar.Toggle() end end, "barShown" },
+            { Cmd.ns.Bar and Cmd.ns.Bar.LabelVisibility() or L["Order bar: always visible"], function() if Cmd.ns.Bar then Cmd.ns.Bar.ToggleAutoHide() end end, "barVis" },
             { L["Style"], function() UI.SetWindowShown(true); if frame then ShowTab(8) end end },
             { "Discord", function() if Cmd.ns.Discord then Cmd.ns.Discord.Show() end end },
             { L["Hide this button"], function()
@@ -2424,11 +2440,14 @@ local function ToggleMinimapMenu()
                 Print(L["minimap button hidden: /fb minimap brings it back."])
             end },
         }
+        m:SetSize(180, #items * 28 + 12)
         for i, it in ipairs(items) do
-            local b = MakeSkinButton(m, it[1], 158, 24, { size = 12 })
+            local b = MakeSkinButton(m, it[1], 168, 24, { size = 12 })
             b:SetPoint("TOPLEFT", 6, -6 - (i - 1) * 28)
             b:SetScript("OnClick", function() m:Hide(); it[2]() end)
-            if it[3] == "plates" then m.plates = b end
+            if it[3] == "plates" then m.plates = b
+            elseif it[3] == "barShown" then m.barShown = b
+            elseif it[3] == "barVis" then m.barVis = b end
         end
         if Cmd.ns.Theme then Cmd.ns.Theme.Popup(m) end
         m:SetScript("OnUpdate", function(self, elapsed)
@@ -2448,6 +2467,8 @@ local function ToggleMinimapMenu()
     end
     mmMenu.plates:SetText(CombatPlates.Label())
     mmMenu.plates:SetEnabled(CombatPlates.Loaded())
+    if mmMenu.barShown and Cmd.ns.Bar then mmMenu.barShown:SetText(Cmd.ns.Bar.LabelShown()) end
+    if mmMenu.barVis and Cmd.ns.Bar then mmMenu.barVis:SetText(Cmd.ns.Bar.LabelVisibility()) end
     mmMenu.away = 0
     mmMenu:Show()
 end
@@ -3228,6 +3249,16 @@ SlashCmdList.FOREVERBOTS = function(msg)
         elseif class == "on" then SetMinimapShown(true)
         else SetMinimapShown(ForeverBotsDB.minimap == nil or ForeverBotsDB.minimap.hidden == true) end
         Print(L["minimap button: %s"]:format((ForeverBotsDB.minimap and ForeverBotsDB.minimap.hidden) and L["hidden"] or L["shown"]) .. "  (/fb minimap on|off|reset)")
+        return
+    end
+    if verb == "bar" then
+        local B = Cmd.ns.Bar
+        if not B then Print(L["%s is missing: reinstall the add-on."]:format("ForeverBots_Bar.lua")); return end
+        if class == "lock" then B.SetLocked(not (ForeverBotsDB.bar and ForeverBotsDB.bar.locked))
+        elseif class == "scale" then B.SetScale(role)
+        elseif class == "reset" then B.Reset()
+        elseif class == "group" then B.ToggleAutoHide()
+        else B.Toggle() end
         return
     end
     if verb == "style" or verb == "theme" then
