@@ -214,6 +214,7 @@ Playerbot::AnimaHooks::WorldEventNotice MakePlayerNotice(char const* event_name,
     ev.in_group = player->GetGroup() != nullptr;
     ev.in_instance = player->GetMap() && player->GetMap()->Instanceable();
     ev.is_bot = Playerbot::AnimaHooks::IsBotPlayer(ev.bot_guid);
+    ev.data_str.emplace_back("gender", player->GetGender() == GENDER_FEMALE ? "female" : "male");
     return ev;
 }
 
@@ -326,11 +327,13 @@ void EnrichPartyMeta(Playerbot::AnimaHooks::WorldEventNotice& ev, Player* player
 {
     if (!player)
         return;
+    ev.data_int.emplace_back("timestamp_ms", int64(GameTime::GetGameTimeMS()));
     std::string const zname = LocalizedZoneName(player->GetZoneId());
     if (!zname.empty())
         ev.data_str.emplace_back("zone_name", zname);
     if (Group* grp = player->GetGroup())
     {
+        ev.data_str.emplace_back("channel_hint", grp->isRaidGroup() ? "raid" : "party");
         uint32 total = 0;
         uint32 alive = 0;
         bool has_human = false;
@@ -354,6 +357,7 @@ void EnrichPartyMeta(Playerbot::AnimaHooks::WorldEventNotice& ev, Player* player
     }
     else
     {
+        ev.data_str.emplace_back("channel_hint", "say");
         ev.data_int.emplace_back("group_id", 0);
         ev.data_int.emplace_back("party_has_human", 0);
         ev.data_int.emplace_back("party_alive_count", player->IsAlive() ? 1 : 0);
@@ -646,6 +650,41 @@ void ExecutePendingEffect(HodesAnima::Runtime::PendingWorldEffect const& item)
         {
             if (Player* target = ObjectAccessor::FindPlayerByName(eff.str3))
                 p->Whisper(eff.str2, LANG_UNIVERSAL, target);
+        }
+        else if (eff.str1 == "guild")
+        {
+            if (Guild* guild = p->GetGuild())
+                guild->BroadcastToGuild(p->GetSession(), false, eff.str2, LANG_UNIVERSAL);
+            else
+                p->Say(eff.str2, LANG_UNIVERSAL);
+        }
+        else if (eff.str1 == "raid")
+        {
+            if (Group* grp = p->GetGroup(); grp && grp->isRaidGroup())
+            {
+                WorldPackets::Chat::Chat chatPacket;
+                chatPacket.Initialize(grp->IsLeader(p->GetGUID()) ? CHAT_MSG_RAID_LEADER : CHAT_MSG_RAID, LANG_UNIVERSAL, p, nullptr, eff.str2);
+                grp->BroadcastPacket(chatPacket.Write(), false);
+            }
+            else if (Group* grp = p->GetGroup())
+            {
+                WorldPackets::Chat::Chat chatPacket;
+                chatPacket.Initialize(grp->IsLeader(p->GetGUID()) ? CHAT_MSG_PARTY_LEADER : CHAT_MSG_PARTY, LANG_UNIVERSAL, p, nullptr, eff.str2);
+                grp->BroadcastPacket(chatPacket.Write(), false, grp->GetMemberGroup(p->GetGUID()));
+            }
+            else
+                p->Say(eff.str2, LANG_UNIVERSAL);
+        }
+        else if (eff.str1 == "party")
+        {
+            if (Group* grp = p->GetGroup())
+            {
+                WorldPackets::Chat::Chat chatPacket;
+                chatPacket.Initialize(grp->IsLeader(p->GetGUID()) ? CHAT_MSG_PARTY_LEADER : CHAT_MSG_PARTY, LANG_UNIVERSAL, p, nullptr, eff.str2);
+                grp->BroadcastPacket(chatPacket.Write(), false, grp->GetMemberGroup(p->GetGUID()));
+            }
+            else
+                p->Say(eff.str2, LANG_UNIVERSAL);
         }
         else
             p->Say(eff.str2, LANG_UNIVERSAL);
@@ -1733,6 +1772,70 @@ public:
 #endif
     }
 
+    void OnTradePreComplete(Player* player, Player* trader) override
+    {
+#ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
+        if (!player || !trader || !HodesAnima::Runtime::HasActiveHook("trade.item_received"))
+            return;
+        auto capture_side = [&](Player* bot, Player* partner) {
+            uint64 const bguid = bot->GetGUID().GetCounter();
+            uint64 const pguid = partner->GetGUID().GetCounter();
+            if (!Playerbot::AnimaHooks::IsBotPlayer(bguid))
+                return;
+            TradeData* mine = bot->GetTradeData();
+            TradeData* his = partner->GetTradeData();
+            if (!mine || !his)
+                return;
+            Playerbot::AnimaHooks::TradeOfferSnapshot snap;
+            snap.bot_guid = bguid;
+            snap.partner_guid = pguid;
+            snap.copper_received = his->GetMoney();
+            snap.copper_given = mine->GetMoney();
+            for (uint8 i = 0; i < TRADE_SLOT_TRADED_COUNT; ++i)
+            {
+                if (Item* it = his->GetItem(TradeSlots(i)))
+                {
+                    if (ItemTemplate const* t = it->GetTemplate())
+                    {
+                        snap.max_quality_received = std::max(snap.max_quality_received, uint32(t->GetQuality()));
+                        std::string label = t->GetName(LOCALE_enUS);
+                        if (label.empty())
+                            label = "item#" + std::to_string(t->GetId());
+                        if (it->GetCount() > 1)
+                            label += " x" + std::to_string(it->GetCount());
+                        snap.items_received.push_back(std::move(label));
+                    }
+                }
+                if (Item* it = mine->GetItem(TradeSlots(i)))
+                {
+                    if (ItemTemplate const* t = it->GetTemplate())
+                    {
+                        std::string label = t->GetName(LOCALE_enUS);
+                        if (label.empty())
+                            label = "item#" + std::to_string(t->GetId());
+                        if (it->GetCount() > 1)
+                            label += " x" + std::to_string(it->GetCount());
+                        snap.items_given.push_back(std::move(label));
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_trade_snap_mtx);
+                auto it = g_last_trade_snap.find(bguid);
+                if (it != g_last_trade_snap.end() && it->second.partner_guid == pguid)
+                    snap.has_upgrade = it->second.has_upgrade;
+                if (g_last_trade_snap.size() > 2048)
+                    g_last_trade_snap.clear();
+                g_last_trade_snap[bguid] = std::move(snap);
+            }
+        };
+        capture_side(player, trader);
+        capture_side(trader, player);
+#else
+        (void)player; (void)trader;
+#endif
+    }
+
     void OnTradeCompleted(Player* player, Player* trader) override
     {
 #ifdef HODES_ANIMA_WITH_PLAYERBOT_V2
@@ -1757,28 +1860,39 @@ public:
             }
             if (!found || snap.partner_guid != pguid)
                 return;
-            if (snap.items_received.empty() && snap.copper_received == 0)
+            bool const got_any = !snap.items_received.empty() || snap.copper_received > 0;
+            bool const gave_any = !snap.items_given.empty() || snap.copper_given > 0;
+            if (!got_any && !gave_any)
                 return;
 
-            std::string items_joined;
-            std::size_t const max_show = std::min<std::size_t>(4, snap.items_received.size());
-            for (std::size_t i = 0; i < max_show; ++i)
-            {
-                if (i > 0)
-                    items_joined += ", ";
-                items_joined += snap.items_received[i];
-            }
+            auto join_items = [](std::vector<std::string> const& list) -> std::string {
+                std::string out;
+                std::size_t const max_show = std::min<std::size_t>(4, list.size());
+                for (std::size_t i = 0; i < max_show; ++i)
+                {
+                    if (i > 0)
+                        out += ", ";
+                    out += list[i];
+                }
+                return out;
+            };
+
+            std::string const items_joined = join_items(snap.items_received);
+            std::string const given_joined = join_items(snap.items_given);
+            char const* direction = (got_any && gave_any) ? "exchange" : (got_any ? "received" : "given");
 
             auto ev = MakePlayerNotice("trade.item_received", bot);
             ev.data_str.emplace_back("partner_name", partner->GetName());
             ev.data_str.emplace_back("items_received", items_joined);
+            ev.data_str.emplace_back("items_given", given_joined);
+            ev.data_str.emplace_back("direction", direction);
             ev.data_int.emplace_back("partner_guid", int64(pguid));
             ev.data_int.emplace_back("partner_is_bot", Playerbot::AnimaHooks::IsBotPlayer(pguid) ? 1 : 0);
             ev.data_int.emplace_back("items_received_count", int64(snap.items_received.size()));
             ev.data_int.emplace_back("items_given_count", int64(snap.items_given.size()));
             ev.data_int.emplace_back("copper_received", int64(snap.copper_received));
             ev.data_int.emplace_back("copper_given", int64(snap.copper_given));
-            ev.data_int.emplace_back("is_gift", (snap.items_given.empty() && snap.copper_given == 0) ? 1 : 0);
+            ev.data_int.emplace_back("is_gift", (got_any && !gave_any) ? 1 : 0);
             ev.data_int.emplace_back("has_upgrade", snap.has_upgrade ? 1 : 0);
             ev.data_int.emplace_back("max_quality", int64(snap.max_quality_received));
             EnrichPartyMeta(ev, bot);

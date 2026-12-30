@@ -2375,6 +2375,12 @@ void WriteMoment(ConfigReader::BridgeConfig const& cfg, Moment const& m, uint32 
         e.numbers.emplace_back("swearing", 1);
     e.fields.emplace_back("weather", WeatherWord(bot->GetMap() ? bot->GetMap()->GetZoneWeather(bot->GetZoneId()) : WEATHER_STATE_FINE));
     e.fields.emplace_back("time_of_day", TimeOfDayWord());
+    std::string const scope_key = BridgeHodesExt::ScopeKeyFor(bot, channel);
+    if (!scope_key.empty())
+    {
+        if (std::string const rj = BridgeHodesExt::BuildRecentChatJson(scope_key, now_ms, "", ""); !rj.empty())
+            e.raw.emplace_back("recent_chat", rj);
+    }
     Write(e);
     if (g_chat.size() > 2048)
         g_chat.clear();

@@ -1110,6 +1110,7 @@ class TC_GAME_API PlayerScript : public ScriptObject
         // both inventories were saved (world session update, once per trade). trader is the other player. Notify-only:
         // the trade is complete either way. A handler must not kill, despawn, delete, remove from the world or end
         // combat synchronously; defer that to the next update.
+        virtual void OnTradePreComplete(Player* player, Player* trader);
         virtual void OnTradeCompleted(Player* player, Player* trader);
 
         // Called after a player's mail was saved and is on its way to the recipient (world session update, also from
@@ -1698,6 +1699,7 @@ class TC_GAME_API ScriptMgr
         void OnPlayerLeaveCombat(Player* player);
         void OnPlayerResurrect(Player* player);
         void OnPlayerEnvironmentalDeath(Player* player, uint8 type);
+        void OnPlayerTradePreComplete(Player* player, Player* trader);
         void OnPlayerTradeCompleted(Player* player, Player* trader);
         void OnPlayerMailSent(Player* player, ObjectGuid receiverGuid, ObjectGuid mailbox, std::string const& subject,
             std::string const& body, uint64 money, uint64 cod, bool hasItems);

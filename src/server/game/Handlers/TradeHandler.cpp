@@ -496,6 +496,8 @@ void WorldSession::HandleAcceptTradeOpcode(WorldPackets::Trade::AcceptTrade& acc
             return;
         }
 
+        sScriptMgr->OnPlayerTradePreComplete(_player, trader);
+
         // execute trade: 1. remove
         for (uint8 i = 0; i < TRADE_SLOT_TRADED_COUNT; ++i)
         {

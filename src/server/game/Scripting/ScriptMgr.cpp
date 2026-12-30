@@ -2495,6 +2495,11 @@ void ScriptMgr::OnPlayerItemAdd(Player* player, Item* item)
     FOREACH_SCRIPT(PlayerScript)->OnItemAdd(player, item);
 }
 
+void ScriptMgr::OnPlayerTradePreComplete(Player* player, Player* trader)
+{
+    FOREACH_SCRIPT(PlayerScript)->OnTradePreComplete(player, trader);
+}
+
 void ScriptMgr::OnPlayerTradeCompleted(Player* player, Player* trader)
 {
     FOREACH_SCRIPT(PlayerScript)->OnTradeCompleted(player, trader);
@@ -3747,6 +3752,10 @@ void PlayerScript::OnItemUnequip(Player* /*player*/, Item* /*item*/, uint8 /*bag
 }
 
 void PlayerScript::OnItemAdd(Player* /*player*/, Item* /*item*/)
+{
+}
+
+void PlayerScript::OnTradePreComplete(Player* /*player*/, Player* /*trader*/)
 {
 }
 
